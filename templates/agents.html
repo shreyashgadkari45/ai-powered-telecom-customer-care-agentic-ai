@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Agents & Workflow Report</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <script src="https://unpkg.com/@tailwindcss/browser@4"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+    <style>
+        body { font-family: 'Inter', sans-serif; }
+        pre, code { font-family: 'JetBrains Mono', monospace; }
+        
+        /* Custom scrollbar */
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 10px; }
+        ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.3); }
+        
+        .agent-card { transition: transform 0.2s ease, box-shadow 0.2s ease; }
+        .agent-card:hover { transform: translateY(-2px); box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 8px 10px -6px rgba(0, 0, 0, 0.5); border-color: rgba(99, 102, 241, 0.4); }
+    </style>
+</head>
+<body class="bg-slate-950 text-slate-50 min-h-screen p-6 sm:p-10 selection:bg-indigo-500/30 relative overflow-x-hidden">
+
+    <!-- Ambient Background Effects -->
+    <div class="absolute top-[-20%] left-[-10%] w-[50%] h-[50%] bg-indigo-600/10 rounded-full blur-[120px] pointer-events-none z-0"></div>
+    <div class="absolute bottom-[-20%] right-[-10%] w-[50%] h-[50%] bg-emerald-600/10 rounded-full blur-[120px] pointer-events-none z-0"></div>
+
+    <div class="max-w-7xl mx-auto relative z-10 space-y-10">
+        
+        <!-- Header -->
+        <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+            <div>
+                <h1 class="text-3xl font-bold tracking-tight text-white mb-2 bg-clip-text text-transparent bg-gradient-to-r from-indigo-400 to-cyan-400">Agent Intelligence Report</h1>
+                <p class="text-slate-400">Deep dive into GenericAI's multi-agent workflow, logic, and tools.</p>
+            </div>
+            <a href="/" class="px-5 py-2.5 bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold rounded-xl border border-slate-700 transition-colors">Back Home</a>
+        </div>
+
+        <!-- Workflow Diagram -->
+        <div class="bg-slate-900/60 backdrop-blur-xl border border-white/10 rounded-3xl p-6 sm:p-8 shadow-2xl">
+            <h2 class="text-xl font-bold text-white mb-6">Multi-Agent Orchestration Flow</h2>
+            <div class="bg-slate-950/80 p-6 rounded-2xl border border-white/5 overflow-x-auto flex justify-center">
+                <div class="mermaid">
+                    graph TD
+                        %% Define styles for nodes
+                        classDef start_end fill:#f9f9f9,stroke:#333,stroke-width:2px,color:#333;
+                        classDef supervisor fill:#6366f1,stroke:#4f46e5,stroke-width:2px,color:#fff,font-weight:bold;
+                        classDef specialist fill:#1e293b,stroke:#334155,stroke-width:2px,color:#f8fafc;
+                        classDef tool fill:#10b981,stroke:#059669,stroke-width:1px,color:#fff;
+
+                        %% Nodes
+                        START((Start)):::start_end
+                        END((End)):::start_end
+
+                        VER["Verification Agent"]:::specialist
+                        SUP["Supervisor Agent<br/><small>(Intent & Sentiment Analysis)</small>"]:::supervisor
+
+                        %% Specialists
+                        TEC["Technical Agent"]:::specialist
+                        BIL["Billing Agent"]:::specialist
+                        ACC["Account Agent"]:::specialist
+                        PRO["Product Agent"]:::specialist
+                        ORD["Order Agent"]:::specialist
+                        GEN["General Agent"]:::specialist
+
+                        %% Workflow Edges
+                        START -->|New Message| VER
+                        VER -->|Verified| SUP
+                        VER -->|Needs ID| END
+
+                        SUP -->|technical| TEC
+                        SUP -->|billing| BIL
+                        SUP -->|account| ACC
+                        SUP -->|product| PRO
+                        SUP -->|order| ORD
+                        SUP -->|general| GEN
+                        SUP -->|FINISH| END
+
+                        %% All specialists end the turn to wait for user reply
+                        TEC -->|Reply to User| END
+                        BIL -->|Reply to User| END
+                        ACC -->|Reply to User| END
+                        PRO -->|Reply to User| END
+                        ORD -->|Reply to User| END
+                        GEN -->|Reply to User| END
+                </div>
+            </div>
+            <p class="text-sm text-slate-400 mt-4 leading-relaxed">
+                When a message arrives, the <strong>Supervisor Agent</strong> acts as a highly intelligent router. It classifies the user's intent and sentiment and directs the payload to a highly contextualized <strong>Specialist Agent</strong>. 
+                Each specialist is equipped with its own unique set of tools to query databases and take actions on behalf of the customer.
+            </p>
+        </div>
+
+        <!-- Agents Grid -->
+        <div>
+            <h2 class="text-xl font-bold text-white mb-6">Agent Roster & Capabilities</h2>
+            <div id="agentsGrid" class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <!-- Injected via JS -->
+            </div>
+        </div>
+
+    </div>
+
+    <script>
+        mermaid.initialize({ 
+            startOnLoad: true, 
+            theme: 'dark',
+            securityLevel: 'loose',
+            fontFamily: 'Inter, sans-serif'
+        });
+
+        async function fetchAgentsData() {
+            try {
+                const res = await fetch('/api/agents');
+                const data = await res.json();
+                renderAgents(data);
+            } catch(e) {
+                console.error("Failed to fetch agents data:", e);
+                document.getElementById('agentsGrid').innerHTML = `
+                    <div class="col-span-full p-6 bg-red-500/10 border border-red-500/20 rounded-2xl text-red-400">
+                        Failed to load agent data. Please ensure the server is running.
+                    </div>
+                `;
+            }
+        }
+
+        function renderAgents(data) {
+            const grid = document.getElementById('agentsGrid');
+            grid.innerHTML = '';
+            
+            // Render supervisor first
+            if (data.supervisor) {
+                grid.innerHTML += createAgentCard('supervisor', data.supervisor, true);
+            }
+
+            // Render specialists
+            Object.keys(data).forEach(key => {
+                if (key !== 'supervisor') {
+                    grid.innerHTML += createAgentCard(key, data[key]);
+                }
+            });
+        }
+
+        function createAgentCard(id, agent, isSupervisor = false) {
+            const badgeColor = isSupervisor ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/30' : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30';
+            const toolsList = agent.tools.map(t => `<span class="px-2 py-1 bg-slate-800 border border-slate-700 rounded-md text-xs font-mono text-cyan-300 shadow-sm">${t}</span>`).join('');
+            
+            return `
+                <div class="agent-card bg-slate-900/60 backdrop-blur-xl border border-white/10 rounded-3xl p-6 sm:p-8 flex flex-col h-full">
+                    <div class="flex justify-between items-start mb-4">
+                        <div>
+                            <h3 class="text-lg font-bold text-white">${agent.name}</h3>
+                            <div class="mt-2 inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${badgeColor}">
+                                ${agent.type}
+                            </div>
+                        </div>
+                        <div class="w-10 h-10 rounded-xl bg-slate-800 flex items-center justify-center border border-white/5">
+                            <svg class="w-5 h-5 ${isSupervisor ? 'text-indigo-400' : 'text-emerald-400'}" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                            </svg>
+                        </div>
+                    </div>
+                    
+                    <div class="flex-grow">
+                        <h4 class="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">System Prompt</h4>
+                        <div class="bg-[#0b1120] rounded-xl p-4 border border-slate-800/80 mb-6 h-32 overflow-y-auto">
+                            <pre class="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed">${agent.prompt.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>
+                        </div>
+
+                        <h4 class="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-2">Available Tools</h4>
+                        <div class="flex flex-wrap gap-2">
+                            ${toolsList || '<span class="text-slate-500 text-sm italic">No specific tools</span>'}
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        // Initialize
+        fetchAgentsData();
+    </script>
+</body>
+</html>

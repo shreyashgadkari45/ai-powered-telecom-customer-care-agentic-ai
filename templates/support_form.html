@@ -1,0 +1,1089 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Customer Support</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <script src="https://unpkg.com/@tailwindcss/browser@4"></script>
+    <style>
+        body { font-family: 'Inter', sans-serif; }
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.35); border-radius: 999px; }
+        ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.5); }
+
+        .voice-stage[data-state="idle"] .voice-core {
+            box-shadow: 0 0 0 1px rgba(148, 163, 184, 0.18), 0 18px 44px rgba(15, 23, 42, 0.35);
+        }
+
+        .voice-stage[data-state="listening"] .voice-core {
+            box-shadow: 0 0 0 12px rgba(16, 185, 129, 0.10), 0 0 0 24px rgba(16, 185, 129, 0.05), 0 22px 56px rgba(16, 185, 129, 0.20);
+            transform: scale(1.02);
+        }
+
+        .voice-stage[data-state="speaking"] .voice-core {
+            box-shadow: 0 0 0 12px rgba(99, 102, 241, 0.12), 0 0 0 24px rgba(99, 102, 241, 0.06), 0 22px 56px rgba(99, 102, 241, 0.20);
+            transform: scale(1.02);
+        }
+
+        .voice-stage[data-state="paused"] .voice-core {
+            box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.22), 0 18px 44px rgba(15, 23, 42, 0.35);
+        }
+
+        .voice-core {
+            transition: transform 180ms ease, box-shadow 180ms ease;
+        }
+    </style>
+</head>
+<body class="min-h-screen bg-slate-950 text-slate-100">
+    <main class="mx-auto flex min-h-screen w-full max-w-7xl flex-col px-4 py-6 sm:px-6 lg:px-8">
+        <header class="mb-6 flex flex-col gap-4 border-b border-white/8 pb-5 lg:flex-row lg:items-end lg:justify-between">
+            <div>
+                <p class="text-xs font-semibold uppercase tracking-[0.22em] text-emerald-400">GenericAI Support</p>
+                <h1 class="mt-2 text-3xl font-semibold text-white">Browser Voice Bot with Chat Backup</h1>
+                <p id="stepSubtitle" class="mt-2 max-w-3xl text-sm text-slate-400">
+                    Start the browser voice bot, speak naturally, and continue in chat if the customer wants typed help too.
+                </p>
+            </div>
+            <div class="grid gap-3 sm:grid-cols-3 lg:min-w-[34rem]">
+                <div class="rounded-lg border border-white/8 bg-slate-900/70 px-4 py-3">
+                    <div class="text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-500">Voice</div>
+                    <div id="voiceCapability" class="mt-1 text-sm text-slate-200">Checking browser support...</div>
+                </div>
+                <div class="rounded-lg border border-white/8 bg-slate-900/70 px-4 py-3">
+                    <div class="text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-500">Assistant</div>
+                    <div id="agentIndicator" class="mt-1 text-sm text-slate-200">Not connected</div>
+                </div>
+                <div class="rounded-lg border border-white/8 bg-slate-900/70 px-4 py-3">
+                    <div class="text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-500">Session</div>
+                    <div id="sessionIndicator" class="mt-1 truncate text-sm text-slate-200">Idle</div>
+                </div>
+            </div>
+        </header>
+
+        <section class="mb-6 grid gap-4 rounded-xl border border-white/8 bg-slate-900/70 p-4 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_auto] lg:items-end">
+            <div>
+                <label for="identifier" class="mb-1.5 block text-sm font-medium text-slate-400">Phone Number or Email</label>
+                <input
+                    type="text"
+                    id="identifier"
+                    placeholder="+1234567890 or john@example.com"
+                    value="+918431717251"
+                    class="w-full rounded-lg border border-white/10 bg-slate-950 px-4 py-3 text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25"
+                >
+            </div>
+            <div>
+                <label for="mode" class="mb-1.5 block text-sm font-medium text-slate-400">Interaction Mode</label>
+                <select
+                    id="mode"
+                    class="w-full rounded-lg border border-white/10 bg-slate-950 px-4 py-3 text-white focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25"
+                >
+                    <option value="voice" selected>Browser Voice Assistant</option>
+                    <option value="chat">Chat Only</option>
+                    <option value="call">Phone Call</option>
+                </select>
+            </div>
+            <button
+                id="btnRequestCall"
+                class="h-[50px] rounded-lg bg-indigo-600 px-5 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-70"
+            >
+                Connect to AI Agent
+            </button>
+        </section>
+
+        <div id="errorMessage" class="mb-5 min-h-[1.25rem] text-sm text-rose-400"></div>
+
+        <section id="callPanel" class="hidden rounded-xl border border-white/8 bg-slate-900/70 p-6">
+            <div class="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                    <h2 class="text-xl font-semibold text-white">Phone Callback Status</h2>
+                    <p class="mt-1 text-sm text-slate-400">Use this only when you want Twilio to call the customer directly.</p>
+                </div>
+                <div class="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-300">
+                    Call workflow active
+                </div>
+            </div>
+            <div class="mt-6 rounded-lg border border-white/8 bg-slate-950 px-4 py-4">
+                <p id="callStatusText" class="text-sm text-slate-300">Waiting for Twilio status...</p>
+            </div>
+        </section>
+
+        <section id="workspace" class="hidden flex-1">
+            <div class="grid h-full gap-6 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)]">
+                <section class="flex min-h-[38rem] flex-col rounded-xl border border-white/8 bg-slate-900/70 p-5">
+                    <div class="mb-5 flex flex-wrap items-start justify-between gap-4">
+                        <div>
+                            <h2 class="text-xl font-semibold text-white">Browser Voice Assistant</h2>
+                            <p class="mt-1 text-sm text-slate-400">
+                                The bot listens in the browser, answers back with voice, and keeps subtitles at the bottom like a movie player.
+                            </p>
+                        </div>
+                        <button
+                            id="btnToggleListening"
+                            class="h-[42px] rounded-lg border border-emerald-500/30 bg-emerald-500/12 px-4 text-sm font-semibold text-emerald-300 transition hover:bg-emerald-500/18 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                            Start Listening
+                        </button>
+                    </div>
+
+                    <div class="mb-4 grid gap-4 lg:grid-cols-[minmax(0,1fr)_13rem]">
+                        <div class="rounded-lg border border-white/8 bg-slate-950 p-4">
+                            <div class="text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-500">Voice Status</div>
+                            <div id="voiceStatus" class="mt-2 text-sm text-slate-200">Connect to begin the browser voice session.</div>
+                        </div>
+                        <div class="rounded-lg border border-white/8 bg-slate-950 p-4">
+                            <div class="text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-500">Subtitle Mode</div>
+                            <div id="captionMode" class="mt-2 text-sm text-slate-200">Standby</div>
+                        </div>
+                    </div>
+
+                    <div id="voiceStage" data-state="idle" class="voice-stage relative flex flex-1 flex-col overflow-hidden rounded-xl border border-white/8 bg-slate-950">
+                        <div class="flex flex-1 flex-col items-center justify-center px-6 py-8 text-center">
+                            <div class="voice-core mb-6 flex h-28 w-28 items-center justify-center rounded-full border border-white/10 bg-slate-900 text-white">
+                                <svg viewBox="0 0 24 24" class="h-12 w-12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 1 0 6 0V5a3 3 0 0 0-3-3z"></path>
+                                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                                    <path d="M12 19v3"></path>
+                                    <path d="M8 22h8"></path>
+                                </svg>
+                            </div>
+                            <h3 class="text-2xl font-semibold text-white">Talk to GenericAI</h3>
+                            <p class="mt-3 max-w-xl text-sm leading-6 text-slate-400">
+                                Once the assistant finishes speaking, just talk naturally. If voice misses something, the chat panel stays ready as backup.
+                            </p>
+                        </div>
+
+                        <div class="border-t border-white/8 bg-black/45 px-5 py-4">
+                            <div id="subtitleSpeaker" class="text-[11px] font-semibold uppercase tracking-[0.18em] text-emerald-400">Subtitle</div>
+                            <div id="subtitleText" class="mt-2 min-h-[3.25rem] text-base leading-7 text-white">
+                                Subtitles will appear here while the conversation is happening.
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="flex min-h-[38rem] flex-col rounded-xl border border-white/8 bg-slate-900/70 p-5">
+                    <div class="mb-5">
+                        <h2 class="text-xl font-semibold text-white">Chatbot Fallback</h2>
+                        <p class="mt-1 text-sm text-slate-400">
+                            If the voice bot does not solve the issue smoothly, continue the same conversation here without losing context.
+                        </p>
+                    </div>
+
+                    <div class="flex min-h-0 flex-1 flex-col rounded-lg border border-white/8 bg-slate-950 p-4">
+                        <div id="chatBox" class="flex min-h-[23rem] flex-1 flex-col gap-3 overflow-y-auto pr-1"></div>
+                        <div class="mt-4 flex gap-3">
+                            <input
+                                type="text"
+                                id="chatInput"
+                                placeholder="Type here if voice needs backup..."
+                                autocomplete="off"
+                                class="min-w-0 flex-1 rounded-lg border border-white/10 bg-slate-900 px-4 py-3 text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-70"
+                            >
+                            <button
+                                id="btnSendChat"
+                                class="h-[50px] rounded-lg bg-indigo-600 px-5 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-70"
+                            >
+                                Send
+                            </button>
+                        </div>
+                    </div>
+                </section>
+            </div>
+        </section>
+    </main>
+
+    <script>
+        const modeSelect = document.getElementById("mode");
+        const identifierInput = document.getElementById("identifier");
+        const connectButton = document.getElementById("btnRequestCall");
+        const btnToggleListening = document.getElementById("btnToggleListening");
+        const btnSendChat = document.getElementById("btnSendChat");
+        const chatInput = document.getElementById("chatInput");
+        const workspace = document.getElementById("workspace");
+        const callPanel = document.getElementById("callPanel");
+        const stepSubtitle = document.getElementById("stepSubtitle");
+        const errorMessage = document.getElementById("errorMessage");
+        const callStatusText = document.getElementById("callStatusText");
+        const chatBox = document.getElementById("chatBox");
+        const voiceStage = document.getElementById("voiceStage");
+        const subtitleSpeaker = document.getElementById("subtitleSpeaker");
+        const subtitleText = document.getElementById("subtitleText");
+        const voiceStatus = document.getElementById("voiceStatus");
+        const captionMode = document.getElementById("captionMode");
+        const voiceCapability = document.getElementById("voiceCapability");
+        const agentIndicator = document.getElementById("agentIndicator");
+        const sessionIndicator = document.getElementById("sessionIndicator");
+
+        const browserVoiceSupported = Boolean(
+            navigator.mediaDevices &&
+            navigator.mediaDevices.getUserMedia &&
+            window.MediaRecorder
+        );
+        const speechSynthesisSupported = "speechSynthesis" in window;
+
+        let currentStreamId = null;
+        let currentMode = "voice";
+        let isListening = false;
+        let voiceSessionActive = false;
+        let assistantSpeaking = false;
+        let conversationComplete = false;
+        let isTranscribing = false;
+        let microphoneAccessGranted = false;
+        let microphoneStream = null;
+        let mediaRecorder = null;
+        let mediaRecorderMimeType = "audio/webm";
+        let recordingChunks = [];
+        let recordingStartedAt = 0;
+        let speechDetected = false;
+        let lastSoundAt = 0;
+        let restartTimer = null;
+        let voiceMonitorFrame = null;
+        let audioContext = null;
+        let analyserNode = null;
+        let audioSourceNode = null;
+        let analyserBuffer = null;
+
+        function showError(message) {
+            errorMessage.textContent = message;
+        }
+
+        function clearError() {
+            errorMessage.textContent = "";
+        }
+
+        function setVoiceStatus(message) {
+            voiceStatus.textContent = message;
+        }
+
+        function setCaptionMode(message) {
+            captionMode.textContent = message;
+        }
+
+        function setAgentIndicator(message) {
+            agentIndicator.textContent = message;
+        }
+
+        function setSessionIndicator(message) {
+            sessionIndicator.textContent = message;
+        }
+
+        function setStageState(state) {
+            voiceStage.dataset.state = state;
+        }
+
+        function setSubtitle(text, speaker = "Subtitle") {
+            subtitleSpeaker.textContent = speaker;
+            subtitleText.textContent = text || "Subtitles will appear here while the conversation is happening.";
+        }
+
+        function scrollToBottom(element) {
+            element.scrollTop = element.scrollHeight;
+        }
+
+        function createMessageBubble(text, sender, agentName) {
+            const row = document.createElement("div");
+            row.className = sender === "user" ? "flex justify-end" : "flex justify-start";
+
+            const bubble = document.createElement("div");
+            bubble.className = sender === "user"
+                ? "max-w-[88%] rounded-2xl rounded-br-sm bg-indigo-600 px-4 py-3 text-sm text-white shadow-sm"
+                : "max-w-[88%] rounded-2xl rounded-bl-sm border border-white/8 bg-white/6 px-4 py-3 text-sm text-slate-100 shadow-sm";
+
+            if (agentName && sender !== "user") {
+                const label = document.createElement("div");
+                label.className = "mb-1 text-[10px] font-bold uppercase tracking-[0.14em] text-emerald-400";
+                label.textContent = agentName;
+                bubble.appendChild(label);
+            }
+
+            const body = document.createElement("div");
+            body.className = "whitespace-pre-wrap leading-6";
+            body.textContent = text;
+            bubble.appendChild(body);
+            row.appendChild(bubble);
+            return row;
+        }
+
+        function addChatMessage(text, sender, agentName = null) {
+            chatBox.appendChild(createMessageBubble(text, sender, agentName));
+            scrollToBottom(chatBox);
+        }
+
+        function resetWorkspace() {
+            chatBox.innerHTML = "";
+            setVoiceStatus("Connect to begin the browser voice session.");
+            setCaptionMode("Standby");
+            setAgentIndicator("Connecting...");
+            setSessionIndicator("Preparing session...");
+            setStageState("idle");
+            setSubtitle("Subtitles will appear here while the conversation is happening.", "Subtitle");
+        }
+
+        function clearRestartTimer() {
+            if (restartTimer) {
+                clearTimeout(restartTimer);
+                restartTimer = null;
+            }
+        }
+
+        function scheduleRestart(delay = 500) {
+            clearRestartTimer();
+            if (!voiceSessionActive || assistantSpeaking || conversationComplete || isListening || isTranscribing || !browserVoiceSupported) {
+                return;
+            }
+            restartTimer = setTimeout(() => {
+                if (voiceSessionActive && !assistantSpeaking && !conversationComplete && !isListening && !isTranscribing) {
+                    startListening();
+                }
+            }, delay);
+        }
+
+        function updateVoiceControls() {
+            if (currentMode === "call") {
+                btnToggleListening.disabled = true;
+                btnToggleListening.textContent = "Voice Disabled";
+                return;
+            }
+
+            if (!browserVoiceSupported) {
+                btnToggleListening.disabled = true;
+                btnToggleListening.textContent = "Voice Not Supported";
+                return;
+            }
+
+            if (assistantSpeaking) {
+                btnToggleListening.disabled = true;
+                btnToggleListening.textContent = "Assistant Speaking";
+                return;
+            }
+
+            if (isTranscribing) {
+                btnToggleListening.disabled = true;
+                btnToggleListening.textContent = "Processing Voice";
+                return;
+            }
+
+            btnToggleListening.disabled = !currentStreamId || conversationComplete;
+            btnToggleListening.textContent = isListening ? "Pause Listening" : "Start Listening";
+        }
+
+        function setVoiceCapability() {
+            if (browserVoiceSupported && speechSynthesisSupported) {
+                voiceCapability.textContent = "Mic capture with backend transcription is available";
+                return;
+            }
+            if (browserVoiceSupported) {
+                voiceCapability.textContent = "Mic capture is available, spoken replies are limited";
+                return;
+            }
+            voiceCapability.textContent = "Browser voice capture is not supported";
+        }
+
+        function getPreferredVoice() {
+            if (!speechSynthesisSupported) {
+                return null;
+            }
+            const voices = window.speechSynthesis.getVoices();
+            return voices.find((voice) => /en/i.test(voice.lang) && /(aria|zira|jenny|samantha|google us english)/i.test(voice.name))
+                || voices.find((voice) => /en/i.test(voice.lang))
+                || null;
+        }
+
+        function getSupportedRecorderMimeType() {
+            const candidates = [
+                "audio/webm;codecs=opus",
+                "audio/webm",
+                "audio/mp4",
+            ];
+
+            for (const candidate of candidates) {
+                if (MediaRecorder.isTypeSupported(candidate)) {
+                    return candidate;
+                }
+            }
+            return "";
+        }
+
+        function stopMicrophoneStream() {
+            if (!microphoneStream) {
+                return;
+            }
+            microphoneStream.getTracks().forEach((track) => track.stop());
+            microphoneStream = null;
+            microphoneAccessGranted = false;
+        }
+
+        async function requestMicrophoneAccess() {
+            if (!browserVoiceSupported) {
+                return false;
+            }
+
+            if (microphoneStream && microphoneStream.active) {
+                microphoneAccessGranted = true;
+                return true;
+            }
+
+            try {
+                setStageState("paused");
+                setVoiceStatus("Requesting microphone access...");
+                setCaptionMode("Permission");
+                microphoneStream = await navigator.mediaDevices.getUserMedia({
+                    audio: {
+                        echoCancellation: true,
+                        noiseSuppression: true,
+                        autoGainControl: true,
+                    }
+                });
+                microphoneAccessGranted = true;
+                clearError();
+                return true;
+            } catch (error) {
+                microphoneAccessGranted = false;
+                setStageState("paused");
+                setVoiceStatus("Microphone access was not granted.");
+                setCaptionMode("Permission blocked");
+                showError("Please allow microphone access for the browser voice bot, then connect again.");
+                return false;
+            }
+        }
+
+        function stopVoiceMonitor() {
+            if (voiceMonitorFrame) {
+                cancelAnimationFrame(voiceMonitorFrame);
+                voiceMonitorFrame = null;
+            }
+        }
+
+        async function ensureAudioMonitor() {
+            if (!microphoneStream) {
+                return false;
+            }
+
+            if (!audioContext) {
+                const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+                if (!AudioContextCtor) {
+                    return false;
+                }
+                audioContext = new AudioContextCtor();
+            }
+
+            if (audioContext.state === "suspended") {
+                await audioContext.resume();
+            }
+
+            if (!analyserNode) {
+                analyserNode = audioContext.createAnalyser();
+                analyserNode.fftSize = 2048;
+                analyserBuffer = new Uint8Array(analyserNode.fftSize);
+            }
+
+            if (!audioSourceNode) {
+                audioSourceNode = audioContext.createMediaStreamSource(microphoneStream);
+                audioSourceNode.connect(analyserNode);
+            }
+
+            return true;
+        }
+
+        function startVoiceMonitor() {
+            stopVoiceMonitor();
+            speechDetected = false;
+            lastSoundAt = 0;
+            const startedAt = Date.now();
+
+            const loop = () => {
+                if (!isListening || !analyserNode) {
+                    return;
+                }
+
+                analyserNode.getByteTimeDomainData(analyserBuffer);
+                let sumSquares = 0;
+                for (let i = 0; i < analyserBuffer.length; i += 1) {
+                    const normalized = (analyserBuffer[i] - 128) / 128;
+                    sumSquares += normalized * normalized;
+                }
+                const rms = Math.sqrt(sumSquares / analyserBuffer.length);
+                const now = Date.now();
+
+                if (rms > 0.035) {
+                    speechDetected = true;
+                    lastSoundAt = now;
+                    setSubtitle("Listening to the customer...", "Customer");
+                    setVoiceStatus("Listening for the customer's issue...");
+                    setCaptionMode("Live voice capture");
+                }
+
+                if (!speechDetected && now - startedAt > 8000) {
+                    stopListening(false);
+                    setStageState("paused");
+                    setVoiceStatus("I did not catch any speech. Please try again.");
+                    setCaptionMode("Waiting");
+                    showError("No speech was detected. Please speak a little closer to the microphone and try again.");
+                    return;
+                }
+
+                if (speechDetected && now - lastSoundAt > 1000 && now - recordingStartedAt > 1200) {
+                    stopListening(true);
+                    return;
+                }
+
+                if (now - recordingStartedAt > 15000) {
+                    stopListening(true);
+                    return;
+                }
+
+                voiceMonitorFrame = requestAnimationFrame(loop);
+            };
+
+            voiceMonitorFrame = requestAnimationFrame(loop);
+        }
+
+        async function transcribeRecordedAudio(audioBlob) {
+            const formData = new FormData();
+            formData.append("file", audioBlob, "browser-voice.webm");
+
+            const res = await fetch("/api/transcribe-browser-audio", {
+                method: "POST",
+                body: formData
+            });
+
+            let data = {};
+            try {
+                data = await res.json();
+            } catch (error) {
+                data = {};
+            }
+
+            if (!res.ok) {
+                throw new Error(data.error || "Failed to transcribe browser audio.");
+            }
+
+            return (data.text || "").trim();
+        }
+
+        async function ensureCallModeReady() {
+            try {
+                const res = await fetch("/api/callback-health");
+                if (!res.ok) {
+                    throw new Error("Unable to verify callback health.");
+                }
+
+                const status = await res.json();
+                if (!status.ready) {
+                    const hint = status.configured_url
+                        ? `Configured URL: ${status.configured_url}`
+                        : "No public callback URL is configured.";
+                    showError(`Phone Call mode is offline because the public callback tunnel is not running. Start ngrok, then refresh this page. ${hint}`);
+                    return false;
+                }
+
+                clearError();
+                return true;
+            } catch (error) {
+                showError("Phone Call mode is offline because callback health could not be verified. Start ngrok, then refresh this page.");
+                return false;
+            }
+        }
+
+        function describeCallStatus(status) {
+            if (!status) return "Waiting for Twilio status...";
+            if (status.status === "pending") return "Waiting for Twilio to report call status...";
+            if (status.status === "queued") return "Call queued. Twilio is preparing the callback...";
+            if (status.status === "failed") {
+                const sip = status.sip_response_code ? ` SIP ${status.sip_response_code}.` : "";
+                return `Call failed.${sip} Please check Twilio geo permissions, trial verification, and destination carrier acceptance.`;
+            }
+            if (status.status === "completed") {
+                const duration = status.duration ? ` Duration: ${status.duration}s.` : "";
+                return `Call completed.${duration}`;
+            }
+            if (status.status === "ringing") return "Phone is ringing now...";
+            if (status.status === "initiated") return "Twilio accepted the request and is starting the call...";
+            if (status.status === "answered") return "Call answered. Connecting audio stream...";
+            return `Call status: ${status.status}`;
+        }
+
+        async function pollCallStatus(callSid) {
+            if (!callSid) {
+                return;
+            }
+
+            for (let attempt = 0; attempt < 40; attempt++) {
+                try {
+                    const res = await fetch(`/call-status/${encodeURIComponent(callSid)}`);
+                    const status = await res.json();
+                    callStatusText.textContent = describeCallStatus(status);
+                    if (["failed", "completed", "busy", "no-answer", "canceled"].includes(status.status)) {
+                        return;
+                    }
+                } catch (error) {
+                    callStatusText.textContent = "Waiting for Twilio status...";
+                }
+                await new Promise((resolve) => setTimeout(resolve, 2000));
+            }
+        }
+
+        function stopListening(shouldUpload = false) {
+            clearRestartTimer();
+            stopVoiceMonitor();
+
+            if (mediaRecorder && mediaRecorder.state !== "inactive") {
+                mediaRecorder._shouldUpload = shouldUpload;
+                mediaRecorder.stop();
+                return;
+            }
+
+            isListening = false;
+            updateVoiceControls();
+        }
+
+        async function startListening() {
+            if (!browserVoiceSupported || !currentStreamId || assistantSpeaking || conversationComplete || isTranscribing || isListening) {
+                return;
+            }
+
+            const micReady = await requestMicrophoneAccess();
+            if (!micReady) {
+                voiceSessionActive = false;
+                updateVoiceControls();
+                return;
+            }
+
+            const monitorReady = await ensureAudioMonitor();
+            if (!monitorReady) {
+                setStageState("paused");
+                setVoiceStatus("Audio monitoring is not available in this browser.");
+                setCaptionMode("Chat fallback");
+                showError("This browser cannot process live microphone audio for the voice bot.");
+                return;
+            }
+
+            clearError();
+            window.speechSynthesis.cancel();
+            mediaRecorderMimeType = getSupportedRecorderMimeType() || "audio/webm";
+            recordingChunks = [];
+            recordingStartedAt = Date.now();
+            speechDetected = false;
+            lastSoundAt = 0;
+
+            try {
+                mediaRecorder = mediaRecorderMimeType
+                    ? new MediaRecorder(microphoneStream, { mimeType: mediaRecorderMimeType })
+                    : new MediaRecorder(microphoneStream);
+            } catch (error) {
+                setStageState("paused");
+                setVoiceStatus("The browser could not start microphone recording.");
+                setCaptionMode("Voice unavailable");
+                showError("This browser could not start audio recording for the voice bot.");
+                return;
+            }
+
+            mediaRecorder._shouldUpload = true;
+            mediaRecorder.ondataavailable = (event) => {
+                if (event.data && event.data.size > 0) {
+                    recordingChunks.push(event.data);
+                }
+            };
+
+            mediaRecorder.onstop = async () => {
+                isListening = false;
+                stopVoiceMonitor();
+                updateVoiceControls();
+
+                if (!mediaRecorder._shouldUpload) {
+                    setStageState("paused");
+                    setVoiceStatus("Voice paused. Continue in chat or start listening again.");
+                    setCaptionMode("Paused");
+                    return;
+                }
+
+                const audioBlob = new Blob(recordingChunks, { type: mediaRecorderMimeType || "audio/webm" });
+                recordingChunks = [];
+
+                if (audioBlob.size < 1800) {
+                    setStageState("paused");
+                    setVoiceStatus("I did not hear enough audio. Please try again.");
+                    setCaptionMode("Waiting");
+                    if (voiceSessionActive) {
+                        scheduleRestart(500);
+                    }
+                    return;
+                }
+
+                isTranscribing = true;
+                setStageState("paused");
+                setVoiceStatus("Transcribing your voice...");
+                setCaptionMode("Processing voice");
+                setSubtitle("Processing your speech...", "Customer");
+                updateVoiceControls();
+
+                try {
+                    const transcript = await transcribeRecordedAudio(audioBlob);
+                    if (!transcript) {
+                        setVoiceStatus("I could not understand the speech. Please try once more.");
+                        setCaptionMode("Waiting");
+                        showError("No clear speech was detected in the recording. Please speak a little louder and try again.");
+                        if (voiceSessionActive) {
+                            scheduleRestart(600);
+                        }
+                        return;
+                    }
+
+                    await sendUserMessage(transcript, "voice");
+                } catch (error) {
+                    showError(error.message || "Failed to transcribe browser audio.");
+                    setVoiceStatus("Voice transcription failed. Continue in chat or try again.");
+                    setCaptionMode("Voice fallback");
+                } finally {
+                    isTranscribing = false;
+                    updateVoiceControls();
+                }
+            };
+
+            try {
+                mediaRecorder.start(250);
+                isListening = true;
+                setStageState("listening");
+                setVoiceStatus("Listening for the customer's issue...");
+                setCaptionMode("Live voice capture");
+                setSubtitle("Listening for the customer...", "Customer");
+                updateVoiceControls();
+                startVoiceMonitor();
+            } catch (error) {
+                isListening = false;
+                setStageState("paused");
+                setVoiceStatus("The browser could not start microphone capture.");
+                setCaptionMode("Voice unavailable");
+                showError("The browser could not begin recording. Please try again.");
+                updateVoiceControls();
+            }
+        }
+
+        async function speakAssistantReply(text, speakerName) {
+            setSubtitle(text, speakerName);
+
+            if (!speechSynthesisSupported || !text) {
+                if (voiceSessionActive && !conversationComplete) {
+                    setStageState("paused");
+                    setVoiceStatus("Reply ready. Continue speaking or use chat.");
+                    setCaptionMode("Voice ready");
+                    scheduleRestart(350);
+                }
+                return;
+            }
+
+            assistantSpeaking = true;
+            setStageState("speaking");
+            setVoiceStatus("Assistant is speaking...");
+            setCaptionMode("Assistant subtitle");
+            updateVoiceControls();
+
+            window.speechSynthesis.cancel();
+
+            await new Promise((resolve) => {
+                const utterance = new SpeechSynthesisUtterance(text);
+                const preferredVoice = getPreferredVoice();
+                if (preferredVoice) {
+                    utterance.voice = preferredVoice;
+                }
+                utterance.rate = 1;
+                utterance.pitch = 1;
+                utterance.onend = resolve;
+                utterance.onerror = resolve;
+                window.speechSynthesis.speak(utterance);
+            });
+
+            assistantSpeaking = false;
+            updateVoiceControls();
+
+            if (conversationComplete) {
+                voiceSessionActive = false;
+                setStageState("paused");
+                setVoiceStatus("This issue flow is complete. Continue in chat if the customer needs follow-up help.");
+                setCaptionMode("Completed");
+                return;
+            }
+
+            if (voiceSessionActive && browserVoiceSupported) {
+                setVoiceStatus("Speak now. The assistant is ready to listen.");
+                setCaptionMode("Ready for voice");
+                scheduleRestart(350);
+                return;
+            }
+
+            setStageState("paused");
+            setVoiceStatus("Voice paused. You can continue in chat.");
+            setCaptionMode("Waiting");
+        }
+
+        async function sendMessageToBackend(message) {
+            const res = await fetch("/chat", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ stream_id: currentStreamId, message })
+            });
+
+            let data = {};
+            try {
+                data = await res.json();
+            } catch (error) {
+                data = {};
+            }
+
+            if (!res.ok) {
+                throw new Error(data.error || "Failed to communicate with the assistant.");
+            }
+
+            return data;
+        }
+
+        async function handleAssistantReply(data, shouldSpeakReply) {
+            const replyText = data.text || "I am sorry, I could not generate a response.";
+            const agentName = data.agent || "GenericAI";
+
+            conversationComplete = Boolean(data.conversation_complete);
+            setAgentIndicator(agentName);
+            addChatMessage(replyText, "agent", agentName);
+            setSubtitle(replyText, agentName);
+
+            if (shouldSpeakReply) {
+                await speakAssistantReply(replyText, agentName);
+                return;
+            }
+
+            if (conversationComplete) {
+                setStageState("paused");
+                setVoiceStatus("Conversation complete. Continue in chat if you need follow-up support.");
+                setCaptionMode("Completed");
+            } else {
+                setStageState("paused");
+                setVoiceStatus("Reply ready. Continue by voice or chat.");
+                setCaptionMode("Ready");
+            }
+        }
+
+        async function sendUserMessage(text, source) {
+            const message = (text || "").trim();
+            if (!message || !currentStreamId) {
+                return;
+            }
+
+            clearError();
+            addChatMessage(message, "user");
+            setSubtitle(message, "Customer");
+            setCaptionMode(source === "voice" ? "Captured from voice" : "Sent from chat");
+
+            chatInput.disabled = true;
+            btnSendChat.disabled = true;
+            updateVoiceControls();
+
+            try {
+                const data = await sendMessageToBackend(message);
+                await handleAssistantReply(data, currentMode === "voice");
+            } catch (error) {
+                showError(error.message || "Network error occurred.");
+                setStageState("paused");
+                setVoiceStatus("Assistant response failed. Continue in chat or reconnect the session.");
+                setCaptionMode("Error");
+            } finally {
+                chatInput.disabled = false;
+                btnSendChat.disabled = false;
+                chatInput.focus();
+                updateVoiceControls();
+            }
+        }
+
+        async function initializeBrowserSession(mode) {
+            const identifier = identifierInput.value.trim();
+            const formData = new FormData();
+            formData.append("identifier", identifier);
+            formData.append("phone_no", identifier);
+
+            const res = await fetch("/request-chat", { method: "POST", body: formData });
+            let data = {};
+            try {
+                data = await res.json();
+            } catch (error) {
+                data = {};
+            }
+
+            if (!res.ok) {
+                throw new Error(data.error || "Failed to create browser support session.");
+            }
+
+            currentStreamId = data.stream_id;
+            currentMode = mode;
+            voiceSessionActive = mode === "voice";
+            conversationComplete = false;
+
+            workspace.classList.remove("hidden");
+            callPanel.classList.add("hidden");
+            resetWorkspace();
+            setSessionIndicator(currentStreamId);
+            stepSubtitle.textContent = mode === "voice"
+                ? "The browser voice bot is active. Speech and chat are both attached to the same support session."
+                : "Chat mode is active. You can still switch on browser voice later if the customer wants it.";
+
+            if (mode === "voice" && !browserVoiceSupported) {
+                showError("This browser does not support live microphone capture for the voice bot. The chatbot fallback is ready on the right.");
+                voiceSessionActive = false;
+                setStageState("paused");
+                setVoiceStatus("Voice input is unavailable in this browser. Continue with chat.");
+                setCaptionMode("Chat fallback");
+            }
+
+            if (mode === "voice" && browserVoiceSupported) {
+                const micReady = await requestMicrophoneAccess();
+                if (!micReady) {
+                    voiceSessionActive = false;
+                }
+            }
+
+            const initData = await sendMessageToBackend("INIT");
+            await handleAssistantReply(initData, mode === "voice");
+            updateVoiceControls();
+        }
+
+        connectButton.addEventListener("click", async () => {
+            const identifier = identifierInput.value.trim();
+            const mode = modeSelect.value;
+
+            if (!identifier) {
+                showError("Please enter a phone number or email before connecting.");
+                return;
+            }
+
+            if (mode === "call" && identifier.includes("@")) {
+                showError("Phone Call mode needs a phone number. Use Browser Voice Assistant or Chat Only for email-based support.");
+                return;
+            }
+
+            clearError();
+            clearRestartTimer();
+            window.speechSynthesis.cancel();
+            stopListening(false);
+            currentStreamId = null;
+            voiceSessionActive = false;
+            assistantSpeaking = false;
+            isTranscribing = false;
+
+            connectButton.disabled = true;
+            connectButton.textContent = "Connecting...";
+            setAgentIndicator("Connecting...");
+            setSessionIndicator("Preparing...");
+
+            try {
+                if (mode === "call") {
+                    const ready = await ensureCallModeReady();
+                    if (!ready) {
+                        throw new Error("Phone Call mode is unavailable until the public callback tunnel is active.");
+                    }
+
+                    const formData = new FormData();
+                    formData.append("identifier", identifier);
+                    formData.append("phone_no", identifier);
+
+                    const res = await fetch("/request-callback", { method: "POST", body: formData });
+                    const data = await res.json();
+
+                    if (!res.ok) {
+                        throw new Error(data.error || "Failed to initiate callback.");
+                    }
+
+                    currentMode = "call";
+                    workspace.classList.add("hidden");
+                    callPanel.classList.remove("hidden");
+                    callStatusText.textContent = "Callback initiated. Twilio is preparing the call.";
+                    stepSubtitle.textContent = "Phone callback mode is active.";
+                    setAgentIndicator("Twilio Voice");
+                    setSessionIndicator(data.call_sid || "Callback queued");
+                    await pollCallStatus(data.call_sid);
+                    return;
+                }
+
+                await initializeBrowserSession(mode);
+            } catch (error) {
+                showError(error.message || "Unable to start the session.");
+                workspace.classList.remove("hidden");
+                callPanel.classList.add("hidden");
+            } finally {
+                connectButton.disabled = false;
+                connectButton.textContent = "Connect to AI Agent";
+                updateVoiceControls();
+            }
+        });
+
+        btnToggleListening.addEventListener("click", async () => {
+            if (isListening) {
+                voiceSessionActive = false;
+                stopListening(false);
+                setStageState("paused");
+                setVoiceStatus("Voice paused. Continue in chat or start listening again.");
+                setCaptionMode("Paused");
+                updateVoiceControls();
+                return;
+            }
+
+            if (!currentStreamId) {
+                showError("Connect to the assistant first.");
+                return;
+            }
+
+            voiceSessionActive = true;
+            currentMode = "voice";
+            await startListening();
+            updateVoiceControls();
+        });
+
+        btnSendChat.addEventListener("click", async () => {
+            const text = chatInput.value.trim();
+            if (!text) {
+                return;
+            }
+            chatInput.value = "";
+            await sendUserMessage(text, "chat");
+        });
+
+        chatInput.addEventListener("keypress", async (event) => {
+            if (event.key === "Enter") {
+                event.preventDefault();
+                const text = chatInput.value.trim();
+                if (!text) {
+                    return;
+                }
+                chatInput.value = "";
+                await sendUserMessage(text, "chat");
+            }
+        });
+
+        modeSelect.addEventListener("change", async () => {
+            currentMode = modeSelect.value;
+            clearError();
+
+            if (modeSelect.value === "call") {
+                await ensureCallModeReady();
+            } else if (modeSelect.value === "voice" && !browserVoiceSupported) {
+                showError("This browser cannot capture microphone audio for the voice assistant. Chat fallback will still work.");
+            }
+        });
+
+        window.addEventListener("beforeunload", () => {
+            window.speechSynthesis.cancel();
+            stopListening(false);
+            stopMicrophoneStream();
+        });
+
+        if (speechSynthesisSupported) {
+            window.speechSynthesis.onvoiceschanged = () => {};
+        }
+
+        setVoiceCapability();
+        updateVoiceControls();
+        if (modeSelect.value === "call") {
+            ensureCallModeReady();
+        }
+    </script>
+</body>
+</html>

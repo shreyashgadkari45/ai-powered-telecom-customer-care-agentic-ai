@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Chat History Portal</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <!-- Tailwind CSS v4 CDN -->
+    <script src="https://unpkg.com/@tailwindcss/browser@4"></script>
+    <style>
+        body { font-family: 'Inter', sans-serif; }
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 10px; }
+        ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.3); }
+        .session-item.active { background: rgba(79, 70, 229, 0.2); border-color: rgba(79, 70, 229, 0.5); }
+    </style>
+</head>
+<body class="bg-slate-950 text-slate-50 h-screen flex overflow-hidden selection:bg-indigo-500/30">
+
+    <!-- Sidebar: Sessions -->
+    <div class="w-1/3 max-w-sm border-r border-white/10 bg-slate-900/50 backdrop-blur-xl flex flex-col h-full relative z-10">
+        <div class="p-6 border-b border-white/10">
+            <h1 class="text-xl font-bold tracking-tight text-white mb-1">Chat History</h1>
+            <p class="text-xs text-slate-400">Admin support conversations</p>
+        </div>
+        <div class="flex-1 overflow-y-auto p-4 space-y-2" id="sessionList">
+            <!-- Populated by JS -->
+            <div class="text-center text-slate-500 text-sm py-10" id="loadingSessions">Loading sessions...</div>
+        </div>
+    </div>
+
+    <!-- Main Content: Chat View -->
+    <div class="flex-1 bg-slate-950 flex flex-col relative">
+        <!-- Ambient Background Effects -->
+        <div class="absolute top-[-20%] right-[-10%] w-[50%] h-[50%] bg-indigo-600/10 rounded-full blur-[120px] pointer-events-none z-0"></div>
+        
+        <div class="p-6 border-b border-white/10 bg-slate-900/30 backdrop-blur-sm z-10 hidden" id="chatHeader">
+            <h2 class="text-lg font-bold text-white" id="headerPhone">Select a conversation</h2>
+            <p class="text-sm text-slate-400" id="headerStreamId"></p>
+        </div>
+        
+        <div class="flex-1 overflow-y-auto p-6 z-10 hidden" id="chatContainer">
+            <div class="max-w-3xl mx-auto space-y-4" id="chatMessages">
+                <!-- Messages populated by JS -->
+            </div>
+        </div>
+
+        <div class="flex-1 flex items-center justify-center z-10" id="emptyState">
+            <div class="text-center text-slate-500">
+                <svg class="w-16 h-16 mx-auto mb-4 opacity-20" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+                </svg>
+                <p>Select a session to view history</p>
+            </div>
+        </div>
+    </div>
+
+<script>
+    let rawHistory = [];
+    let sessions = {}; // Keyed by stream_id
+
+    async function loadHistory() {
+        try {
+            const res = await fetch('/api/history');
+            rawHistory = await res.json();
+            processSessions();
+        } catch (e) {
+            console.error(e);
+            document.getElementById('loadingSessions').textContent = "Failed to load history.";
+        }
+    }
+
+    function processSessions() {
+        sessions = {};
+        // Group by stream_id
+        rawHistory.forEach(msg => {
+            if (!sessions[msg.stream_id]) {
+                sessions[msg.stream_id] = {
+                    stream_id: msg.stream_id,
+                    phone_no: msg.phone_no,
+                    messages: [],
+                    last_active: msg.timestamp
+                };
+            }
+            sessions[msg.stream_id].messages.push(msg);
+            sessions[msg.stream_id].last_active = msg.timestamp; // update to last msg time
+        });
+
+        const sessionArr = Object.values(sessions).sort((a, b) => new Date(b.last_active) - new Date(a.last_active));
+        renderSessionList(sessionArr);
+    }
+
+    function renderSessionList(sessionArr) {
+        const list = document.getElementById('sessionList');
+        list.innerHTML = '';
+        
+        if (sessionArr.length === 0) {
+            list.innerHTML = '<div class="text-center text-slate-500 text-sm py-10">No chat history found.</div>';
+            return;
+        }
+
+        sessionArr.forEach(session => {
+            const div = document.createElement('div');
+            const msgCount = session.messages.length;
+            const preview = session.messages[msgCount - 1].message;
+            
+            div.className = "session-item p-4 rounded-xl border border-white/5 bg-slate-950/50 hover:bg-white/5 cursor-pointer transition-colors";
+            div.onclick = () => {
+                document.querySelectorAll('.session-item').forEach(el => el.classList.remove('active'));
+                div.classList.add('active');
+                renderChat(session);
+            };
+
+            div.innerHTML = `
+                <div class="flex justify-between items-start mb-1">
+                    <span class="font-medium text-slate-200">${session.phone_no}</span>
+                    <span class="text-[10px] text-slate-500">${new Date(session.last_active).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}</span>
+                </div>
+                <p class="text-xs text-slate-400 truncate">${preview}</p>
+                <div class="mt-2 text-[10px] text-indigo-400 bg-indigo-500/10 inline-block px-2 py-0.5 rounded-md">
+                    ${msgCount} messages
+                </div>
+            `;
+            list.appendChild(div);
+        });
+    }
+
+    function renderChat(session) {
+        document.getElementById('emptyState').classList.add('hidden');
+        document.getElementById('chatHeader').classList.remove('hidden');
+        document.getElementById('chatContainer').classList.remove('hidden');
+
+        document.getElementById('headerPhone').textContent = session.phone_no;
+        document.getElementById('headerStreamId').textContent = "Session: " + session.stream_id;
+
+        const container = document.getElementById('chatMessages');
+        container.innerHTML = '';
+
+        session.messages.forEach(msg => {
+            const wrapper = document.createElement('div');
+            wrapper.className = "flex w-full " + (msg.sender === 'user' ? "justify-end" : "justify-start");
+            
+            const bubble = document.createElement('div');
+            
+            if (msg.sender === 'user') {
+                bubble.className = "p-4 rounded-2xl max-w-[80%] text-sm bg-indigo-600 text-white rounded-br-sm shadow-md";
+            } else {
+                bubble.className = "p-4 rounded-2xl max-w-[80%] text-sm bg-slate-800 text-slate-100 rounded-bl-sm border border-white/5 shadow-md flex gap-3 items-start";
+                
+                // Add AI icon
+                const icon = document.createElement('div');
+                icon.className = "shrink-0 w-6 h-6 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center mt-0.5 border border-emerald-500/20";
+                icon.innerHTML = `<svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z" /></svg>`;
+                bubble.appendChild(icon);
+            }
+            
+            const textContent = document.createElement('div');
+            textContent.className = "flex-1 whitespace-pre-wrap";
+            textContent.textContent = msg.message;
+            bubble.appendChild(textContent);
+            
+            wrapper.appendChild(bubble);
+            
+            // Add timestamp
+            const timeWrapper = document.createElement('div');
+            timeWrapper.className = "w-full flex mt-1 " + (msg.sender === 'user' ? "justify-end" : "justify-start");
+            timeWrapper.innerHTML = `<span class="text-[10px] text-slate-500 px-1">${new Date(msg.timestamp).toLocaleString()}</span>`;
+            
+            const group = document.createElement('div');
+            group.className = "w-full flex flex-col";
+            group.appendChild(wrapper);
+            group.appendChild(timeWrapper);
+            
+            container.appendChild(group);
+        });
+
+        // Scroll to bottom
+        const scrollArea = document.getElementById('chatContainer');
+        scrollArea.scrollTop = scrollArea.scrollHeight;
+    }
+
+    loadHistory();
+</script>
+</body>
+</html>
