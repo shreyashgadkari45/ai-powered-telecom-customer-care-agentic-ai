@@ -33,6 +33,13 @@ def _keyword_decision(state: TelecomState):
     text = _latest_user_text(state)
     if not text:
         return None
+    existing_agent = state.get("next_agent")
+    if existing_agent in {"technical", "billing", "account", "product", "order"} and len(text.split()) <= 5:
+        return {
+            "intent": state.get("intent", "GENERAL_INQUIRY"),
+            "sentiment": state.get("sentiment", "CALM"),
+            "next_agent": existing_agent,
+        }
     return classify_issue(text)
 
 def supervisor_node(state: TelecomState):

@@ -41,6 +41,7 @@ dist/
 audio/
 recordings/
 conversations/
+uploads/
 tmp-browser-profile/
 tmp-browser-profile-edge/
 

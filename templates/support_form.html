@@ -175,9 +175,22 @@
                         <div id="chatBox" class="flex min-h-[23rem] flex-1 flex-col gap-3 overflow-y-auto pr-1"></div>
                         <div class="mt-4 flex gap-3">
                             <input
+                                type="file"
+                                id="chatAttachment"
+                                accept="image/*,.pdf,.doc,.docx"
+                                class="hidden"
+                            >
+                            <button
+                                id="btnUploadAttachment"
+                                class="h-[50px] rounded-lg border border-white/10 bg-slate-900 px-4 text-sm font-semibold text-slate-200 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-70"
+                                title="Upload image or document"
+                            >
+                                Upload
+                            </button>
+                            <input
                                 type="text"
                                 id="chatInput"
-                                placeholder="Type here if voice needs backup..."
+                                placeholder="Type a message or note for an upload..."
                                 autocomplete="off"
                                 class="min-w-0 flex-1 rounded-lg border border-white/10 bg-slate-900 px-4 py-3 text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25 disabled:cursor-not-allowed disabled:opacity-70"
                             >
@@ -200,6 +213,8 @@
         const connectButton = document.getElementById("btnRequestCall");
         const btnToggleListening = document.getElementById("btnToggleListening");
         const btnSendChat = document.getElementById("btnSendChat");
+        const btnUploadAttachment = document.getElementById("btnUploadAttachment");
+        const chatAttachment = document.getElementById("chatAttachment");
         const chatInput = document.getElementById("chatInput");
         const workspace = document.getElementById("workspace");
         const callPanel = document.getElementById("callPanel");
@@ -225,6 +240,9 @@
 
         let currentStreamId = null;
         let currentMode = "voice";
+        let syncPollTimer = null;
+        let renderedSyncedMessageIds = new Set();
+        let renderedSyncedFingerprints = new Set();
         let isListening = false;
         let voiceSessionActive = false;
         let assistantSpeaking = false;
@@ -313,12 +331,60 @@
 
         function resetWorkspace() {
             chatBox.innerHTML = "";
+            renderedSyncedMessageIds = new Set();
+            renderedSyncedFingerprints = new Set();
             setVoiceStatus("Connect to begin the browser voice session.");
             setCaptionMode("Standby");
             setAgentIndicator("Connecting...");
             setSessionIndicator("Preparing session...");
             setStageState("idle");
             setSubtitle("Subtitles will appear here while the conversation is happening.", "Subtitle");
+        }
+
+        function stopSessionSync() {
+            if (syncPollTimer) {
+                clearInterval(syncPollTimer);
+                syncPollTimer = null;
+            }
+        }
+
+        async function syncCallMessages() {
+            if (!currentStreamId || currentMode !== "call") {
+                return;
+            }
+            return;
+
+            try {
+                const res = await fetch(`/api/chat-session/${encodeURIComponent(currentStreamId)}`);
+                if (!res.ok) {
+                    return;
+                }
+                const messages = await res.json();
+                messages.forEach((msg) => {
+                    if (msg.sender === "voice_user" || msg.sender === "voice_agent") {
+                        return;
+                    }
+                    const stableId = msg.id || `${msg.timestamp}-${msg.sender}-${msg.message}`;
+                    const fingerprint = `${msg.sender}|${msg.message}`;
+                    if (renderedSyncedMessageIds.has(stableId) || renderedSyncedFingerprints.has(fingerprint)) {
+                        return;
+                    }
+                    renderedSyncedMessageIds.add(stableId);
+                    renderedSyncedFingerprints.add(fingerprint);
+                    const sender = msg.sender === "agent" ? "agent" : "user";
+                    const agentName = sender === "agent" ? "Phone Voice Bot" : null;
+                    addChatMessage(msg.message, sender, agentName);
+                    setSubtitle(msg.message, sender === "agent" ? "Phone Voice Bot" : "Customer");
+                });
+            } catch (error) {
+                console.warn("Unable to sync call messages", error);
+            }
+        }
+
+        function startSessionSync() {
+            stopSessionSync();
+            syncCallMessages();
+            syncPollTimer = setInterval(syncCallMessages, 2500);
         }
 
         function clearRestartTimer() {
@@ -616,6 +682,8 @@
                     const status = await res.json();
                     callStatusText.textContent = describeCallStatus(status);
                     if (["failed", "completed", "busy", "no-answer", "canceled"].includes(status.status)) {
+                        await syncCallMessages();
+                        stopSessionSync();
                         return;
                     }
                 } catch (error) {
@@ -872,16 +940,21 @@
 
             clearError();
             addChatMessage(message, "user");
+            renderedSyncedFingerprints.add(`user|${message}`);
             setSubtitle(message, "Customer");
             setCaptionMode(source === "voice" ? "Captured from voice" : "Sent from chat");
 
             chatInput.disabled = true;
             btnSendChat.disabled = true;
+            btnUploadAttachment.disabled = true;
             updateVoiceControls();
 
             try {
                 const data = await sendMessageToBackend(message);
                 await handleAssistantReply(data, currentMode === "voice");
+                if (data.text) {
+                    renderedSyncedFingerprints.add(`agent|${data.text}`);
+                }
             } catch (error) {
                 showError(error.message || "Network error occurred.");
                 setStageState("paused");
@@ -890,6 +963,65 @@
             } finally {
                 chatInput.disabled = false;
                 btnSendChat.disabled = false;
+                btnUploadAttachment.disabled = false;
+                chatInput.focus();
+                updateVoiceControls();
+            }
+        }
+
+        async function uploadChatAttachment(file) {
+            if (!file || !currentStreamId) {
+                return;
+            }
+
+            const note = chatInput.value.trim();
+            clearError();
+            addChatMessage(`Uploaded ${file.name}${note ? `\nNote: ${note}` : ""}`, "user");
+            renderedSyncedFingerprints.add(`user|Uploaded ${file.name}${note ? `\nNote: ${note}` : ""}`);
+            setSubtitle(`Uploaded ${file.name}`, "Customer");
+            setCaptionMode("Processing upload");
+
+            chatInput.disabled = true;
+            btnSendChat.disabled = true;
+            btnUploadAttachment.disabled = true;
+            updateVoiceControls();
+
+            const formData = new FormData();
+            formData.append("stream_id", currentStreamId);
+            formData.append("file", file);
+            formData.append("note", note);
+
+            try {
+                const res = await fetch("/api/chat-attachment", { method: "POST", body: formData });
+                let data = {};
+                try {
+                    data = await res.json();
+                } catch (error) {
+                    data = {};
+                }
+                if (!res.ok) {
+                    throw new Error(data.error || "Failed to upload the attachment.");
+                }
+
+                if (data.context_message) {
+                    renderedSyncedFingerprints.add(`user|${data.context_message}`);
+                }
+                if (data.text) {
+                    renderedSyncedFingerprints.add(`agent|${data.text}`);
+                }
+                await handleAssistantReply(data, currentMode === "voice");
+                chatInput.value = "";
+                await syncCallMessages();
+            } catch (error) {
+                showError(error.message || "Attachment upload failed.");
+                setStageState("paused");
+                setVoiceStatus("Upload failed. You can try again or continue in chat.");
+                setCaptionMode("Upload error");
+            } finally {
+                chatAttachment.value = "";
+                chatInput.disabled = false;
+                btnSendChat.disabled = false;
+                btnUploadAttachment.disabled = false;
                 chatInput.focus();
                 updateVoiceControls();
             }
@@ -962,6 +1094,7 @@
 
             clearError();
             clearRestartTimer();
+            stopSessionSync();
             window.speechSynthesis.cancel();
             stopListening(false);
             currentStreamId = null;
@@ -992,13 +1125,20 @@
                         throw new Error(data.error || "Failed to initiate callback.");
                     }
 
+                    currentStreamId = data.chat_stream_id;
                     currentMode = "call";
-                    workspace.classList.add("hidden");
+                    voiceSessionActive = false;
+                    conversationComplete = false;
+                    resetWorkspace();
+                    workspace.classList.remove("hidden");
                     callPanel.classList.remove("hidden");
                     callStatusText.textContent = "Callback initiated. Twilio is preparing the call.";
-                    stepSubtitle.textContent = "Phone callback mode is active.";
+                    stepSubtitle.textContent = "Phone callback mode is active. The live call and chat panel are synced to the same support session.";
                     setAgentIndicator("Twilio Voice");
-                    setSessionIndicator(data.call_sid || "Callback queued");
+                    setSessionIndicator(currentStreamId || data.call_sid || "Callback queued");
+                    setVoiceStatus("Phone call is active. You can type in chat at the same time.");
+                    setCaptionMode("Phone + chat sync");
+                    startSessionSync();
                     await pollCallStatus(data.call_sid);
                     return;
                 }
@@ -1046,6 +1186,22 @@
             await sendUserMessage(text, "chat");
         });
 
+        btnUploadAttachment.addEventListener("click", () => {
+            if (!currentStreamId) {
+                showError("Connect to the assistant first.");
+                return;
+            }
+            chatAttachment.click();
+        });
+
+        chatAttachment.addEventListener("change", async () => {
+            const file = chatAttachment.files && chatAttachment.files[0];
+            if (!file) {
+                return;
+            }
+            await uploadChatAttachment(file);
+        });
+
         chatInput.addEventListener("keypress", async (event) => {
             if (event.key === "Enter") {
                 event.preventDefault();
@@ -1071,6 +1227,7 @@
 
         window.addEventListener("beforeunload", () => {
             window.speechSynthesis.cancel();
+            stopSessionSync();
             stopListening(false);
             stopMicrophoneStream();
         });

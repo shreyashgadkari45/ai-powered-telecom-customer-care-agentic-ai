@@ -61,11 +61,11 @@ def resolve_customer(
 
 
 def verification_prompt() -> str:
-    return "Before we continue, please share your registered phone number, email address, or account number for verification."
+    return "Before we continue, please share your registered phone number, email address, or account number for verification. If it is easier, type it in the chat."
 
 
 def verification_retry_prompt() -> str:
-    return "I could not verify that profile yet. Please share your registered phone number, email address, or account number again."
+    return "I could not verify that profile yet. Please share your registered phone number, email address, or account number again. You can type it in the chat if voice is difficult."
 
 
 def verification_success_prompt(customer_name: str | None) -> str:

@@ -1,8 +1,10 @@
 # server.py
 import argparse
 import aiohttp
+import base64
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 import uvicorn
@@ -11,7 +13,6 @@ from contextlib import asynccontextmanager
 import uuid
 import sqlite3
 from typing import Optional
-from bot import run_bot, run_text_bot
 from fastapi import FastAPI, WebSocket, Request, Form, BackgroundTasks, File, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
@@ -21,10 +22,12 @@ from dotenv import load_dotenv
 from loguru import logger
 from twilio.rest import Client
 from pydantic import BaseModel
-import db
-from verification import build_verification_state, verification_prompt, verification_success_prompt
 
 load_dotenv(override=True)
+
+from bot import run_bot, run_text_bot
+import db
+from verification import build_verification_state, verification_prompt, verification_success_prompt
 
 from contextlib import asynccontextmanager
 
@@ -58,6 +61,40 @@ call_data_store = {}
 call_status_store = {}
 
 
+def create_support_chat_session(phone_no: str = "", identifier: str = "", issue_type: str | None = None) -> dict:
+    lookup_value = identifier or phone_no
+    customer_details = db.get_customer_by_identifier(lookup_value) if lookup_value else None
+    if customer_details:
+        phone_no = customer_details["phone_no"]
+    elif not phone_no:
+        phone_no = lookup_value or "Unknown"
+
+    name = customer_details["name"] if customer_details else "Customer"
+    account_number = customer_details["account_number"] if customer_details else "Unknown"
+    issue_type = issue_type or "Unknown Issue - Please ask the user to explain their problem."
+
+    request_id = db.create_support_request(name, phone_no, issue_type)
+    stream_id = str(uuid.uuid4())
+    initial_state = build_verification_state(
+        customer_name=name,
+        phone_number=phone_no,
+        account_number=account_number,
+        customer_identifier=lookup_value,
+    ) | {
+        "issue_type": issue_type,
+        "messages": [],
+    }
+    chat_sessions[stream_id] = initial_state
+    return {
+        "request_id": request_id,
+        "stream_id": stream_id,
+        "phone_no": phone_no,
+        "name": name,
+        "account_number": account_number,
+        "issue_type": issue_type,
+    }
+
+
 def _normalize_server_url(url: str | None) -> str:
     return (url or "").strip().rstrip("/")
 
@@ -81,17 +118,13 @@ def get_public_server_url() -> str:
     if live_ngrok_url:
         return live_ngrok_url
     configured_url = _normalize_server_url(os.getenv("SERVER_URL", ""))
-    if "ngrok-free.dev" in configured_url or "ngrok.app" in configured_url:
-        return ""
     return configured_url
 
 
 def get_public_url_status() -> dict:
     live_ngrok_url = _discover_ngrok_url()
     configured_url = _normalize_server_url(os.getenv("SERVER_URL", ""))
-    effective_url = live_ngrok_url or (
-        "" if ("ngrok-free.dev" in configured_url or "ngrok.app" in configured_url) else configured_url
-    )
+    effective_url = live_ngrok_url or configured_url
     return {
         "configured_url": configured_url,
         "live_ngrok_url": live_ngrok_url,
@@ -126,6 +159,105 @@ async def transcribe_browser_audio(audio_bytes: bytes, content_type: str) -> str
         )
     except (KeyError, IndexError, TypeError):
         return ""
+
+
+async def analyze_uploaded_image(image_bytes: bytes, content_type: str, note: str = "") -> str:
+    groq_api_key = os.getenv("GROQ_API_KEY")
+    if not groq_api_key:
+        return ""
+
+    model = os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+    image_data = base64.b64encode(image_bytes).decode("ascii")
+    catalog_items = db.get_all_products()
+    catalog_text = "\n".join(
+        f"- {item['product_id']}: {item['name']} ({item['category']})"
+        for item in catalog_items
+    )
+    prompt = (
+        "You are helping a customer support agent inspect an uploaded image. "
+        "The support team can handle only products from this catalog:\n"
+        f"{catalog_text}\n\n"
+        "First decide whether the image shows one of the catalog products. "
+        "If a product name, brand, model, packaging text, or strong visual clue matches the catalog, include this exact line: "
+        "Catalog match: <PRODUCT_ID> - <PRODUCT_NAME>. "
+        "If it does not show a catalog product, include this exact line: Catalog match: NONE. "
+        "Then describe only support-relevant visible details, including readable text, numbers, document/card type, "
+        "error messages, damage, screenshots, or product condition. "
+        "Do not claim identity verification or authenticity. "
+        "If the image is unclear, say what is unclear. "
+        f"Customer note: {note.strip() or 'No note provided.'}"
+    )
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{content_type or 'image/jpeg'};base64,{image_data}"
+                        },
+                    },
+                ],
+            }
+        ],
+        "temperature": 0,
+        "max_tokens": 350,
+    }
+    headers = {
+        "Authorization": f"Bearer {groq_api_key}",
+        "Content-Type": "application/json",
+    }
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=45),
+            ) as response:
+                data = await response.json(content_type=None)
+                if response.status >= 400:
+                    logger.warning(f"Groq vision analysis failed: {data}")
+                    return ""
+        return data["choices"][0]["message"]["content"].strip()
+    except Exception as e:
+        logger.warning(f"Image analysis failed: {str(e)}")
+        return ""
+
+
+def normalize_catalog_text(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").lower()).strip()
+
+
+def identify_catalog_product(image_analysis: str, note: str = "") -> dict | None:
+    combined = f"{note or ''} {image_analysis or ''}"
+    normalized_combined = normalize_catalog_text(combined)
+    products = db.get_all_products()
+
+    catalog_match = re.search(
+        r"catalog match:\s*(prd\d{3})\s*-\s*([^\n\r.]+)",
+        image_analysis or "",
+        flags=re.IGNORECASE,
+    )
+    if catalog_match:
+        product_id = catalog_match.group(1).upper()
+        for product in products:
+            if product["product_id"].upper() == product_id:
+                return product
+
+    for product in products:
+        product_id = normalize_catalog_text(product["product_id"])
+        product_name = normalize_catalog_text(product["name"])
+        if product_id and product_id in normalized_combined:
+            return product
+        if product_name and product_name in normalized_combined:
+            return product
+
+    return None
 
 
 def frontend_index_response() -> FileResponse | None:
@@ -207,21 +339,7 @@ async def api_delete_customer(customer_id: int):
 
 @app.get("/api/database")
 async def api_get_database():
-    conn = sqlite3.connect("customer_care.db")
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    
-    data = {}
-    tables = ["customers", "support_requests", "faq", "chat_messages"]
-    for table in tables:
-        try:
-            cursor.execute(f"SELECT * FROM {table}")
-            data[table] = [dict(row) for row in cursor.fetchall()]
-        except:
-            data[table] = []
-            
-    conn.close()
-    return JSONResponse(data)
+    return JSONResponse(db.get_database_snapshot())
 
 @app.get("/api/agents")
 async def api_get_agents():
@@ -309,6 +427,257 @@ async def api_transcribe_browser_audio(file: UploadFile = File(...)):
         logger.error(f"Error transcribing browser audio: {str(e)}")
         return JSONResponse(status_code=500, content={"error": str(e)})
 
+
+def concise_image_findings(image_analysis: str, max_chars: int = 260) -> str:
+    visible_lines = [
+        line
+        for line in (image_analysis or "").splitlines()
+        if not line.strip().lower().startswith("catalog match:")
+    ]
+    findings = " ".join(" ".join(visible_lines).split())
+    if len(findings) <= max_chars:
+        return findings
+    return findings[:max_chars].rsplit(" ", 1)[0] + "."
+
+
+def damaged_image_reply(image_analysis: str, ticket_id: str, product: dict | None = None) -> str:
+    findings = concise_image_findings(image_analysis)
+    product_text = f" for {product['name']}" if product else ""
+    if findings:
+        return (
+            f"Thank you sir, I have received and checked the uploaded image{product_text}. "
+            f"I can see visible product damage: {findings} "
+            "I am sorry for the inconvenience. "
+            f"I have created a return or replacement support ticket {ticket_id}. "
+            "Please keep the product and packaging ready for verification. "
+            "Is there anything else I can help you with?"
+        )
+    return (
+        f"Thank you sir, I have received the uploaded image{product_text}. "
+        "I am sorry for the inconvenience with the product. "
+        f"I have created a return or replacement support ticket {ticket_id}. "
+        "Please keep the product and packaging ready for verification. "
+        "Is there anything else I can help you with?"
+    )
+
+
+def uploaded_image_reply(image_analysis: str) -> str:
+    findings = concise_image_findings(image_analysis)
+    if findings:
+        return (
+            "Thank you sir, I have received and checked the uploaded image. "
+            f"From the image, I can see this: {findings} "
+            "I have added this evidence to the same support case and will continue from here."
+        )
+    return (
+        "Thank you sir, I have received the uploaded image and added it to the same support case. "
+        "Please tell me what you want me to check in this image."
+    )
+
+
+def unsupported_product_image_reply() -> str:
+    return (
+        "Thank you sir, I have checked the uploaded image. "
+        "I am sorry, but I cannot verify this as one of the products available in our store database. "
+        "Please upload an image of the exact product purchased from our store, or share the Order ID so I can check the correct item."
+    )
+
+
+def catalog_product_acknowledgement(product: dict, image_analysis: str) -> str:
+    findings = concise_image_findings(image_analysis)
+    if findings:
+        return (
+            f"Thank you sir, I have received and checked the image for {product['name']}. "
+            f"From the image, I can see this: {findings} "
+            "I have added this evidence to the same support case and will continue from here."
+        )
+    return (
+        f"Thank you sir, I have received the image for {product['name']} and added it to the same support case. "
+        "Please tell me what issue you want me to check for this product."
+    )
+
+
+@app.post("/api/chat-attachment")
+async def api_chat_attachment(
+    stream_id: str = Form(...),
+    file: UploadFile = File(...),
+    note: str = Form(""),
+    notify_voice: bool = Form(False),
+):
+    try:
+        phone_no = db.get_phone_by_stream_id(stream_id)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", file.filename or "attachment")
+        attachment_id = str(uuid.uuid4())
+        upload_dir = os.path.join(os.path.dirname(__file__), "uploads", stream_id)
+        os.makedirs(upload_dir, exist_ok=True)
+        file_path = os.path.join(upload_dir, f"{attachment_id}_{safe_name}")
+
+        content = await file.read()
+        if not content:
+            return JSONResponse(status_code=400, content={"error": "No attachment data received."})
+        with open(file_path, "wb") as output:
+            output.write(content)
+
+        kind = "image" if (file.content_type or "").startswith("image/") else "document"
+        image_analysis = ""
+        if kind == "image":
+            image_analysis = await analyze_uploaded_image(content, file.content_type or "image/jpeg", note)
+            matched_product = identify_catalog_product(image_analysis, note)
+        else:
+            matched_product = None
+
+        context_message = (
+            f"Customer uploaded a {kind} in chat: {safe_name}. "
+            f"Content type: {file.content_type or 'unknown'}. "
+            f"Saved attachment id: {attachment_id}. "
+            f"Customer note: {note.strip() or 'No note provided.'} "
+            f"Catalog product match: {matched_product['product_id'] + ' - ' + matched_product['name'] if matched_product else 'None'}. "
+            f"Image analysis: {image_analysis or 'No automatic image analysis was available.'} "
+            "Use this as supporting context for the ongoing voice/chat support case. "
+            "If visual inspection is required, use the image analysis above, acknowledge the upload, and continue with the next troubleshooting or verification step."
+        )
+        db.save_chat_message(stream_id, phone_no, "user", context_message)
+
+        from graph.workflow import graph
+        from graph.intent_router import is_damage_order_issue
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        config = {"configurable": {"thread_id": stream_id}}
+        current_state = graph.get_state(config)
+        state_values = current_state.values if current_state and hasattr(current_state, "values") else {}
+        customer_details = db.get_customer_by_phone(phone_no) if phone_no != "Unknown" else None
+
+        if kind == "image" and not matched_product:
+            reply = unsupported_product_image_reply()
+            graph.update_state(config, {
+                "customer_name": state_values.get("customer_name") or (customer_details or {}).get("name", "Customer"),
+                "phone_number": phone_no,
+                "account_number": state_values.get("account_number") or (customer_details or {}).get("account_number", "Unknown"),
+                "issue_type": "Unsupported product image uploaded.",
+                "intent": "PRODUCT_SERVICE_ISSUE",
+                "sentiment": "CALM",
+                "next_agent": "product",
+                "is_verified": state_values.get("is_verified", True),
+                "verification_status": state_values.get("verification_status", "verified"),
+                "verification_action": "continue",
+                "messages": [HumanMessage(content=context_message), AIMessage(content=reply)],
+            })
+            db.save_chat_message(stream_id, phone_no, "agent", reply)
+            if notify_voice:
+                db.enqueue_voice_notification(stream_id, phone_no, reply)
+            return {
+                "status": "unsupported_product",
+                "file_name": safe_name,
+                "content_type": file.content_type,
+                "attachment_id": attachment_id,
+                "image_analysis": image_analysis,
+                "context_message": context_message,
+                "text": reply,
+                "agent": "Product Agent",
+                "conversation_complete": False,
+            }
+
+        evidence_text = f"{note} {safe_name} {image_analysis}".strip()
+        if kind == "image" and image_analysis and is_damage_order_issue(evidence_text):
+            ticket_payload = {
+                "summary": "Customer uploaded image evidence for damaged product/order item.",
+                "phone_number": phone_no,
+                "file_name": safe_name,
+                "attachment_id": attachment_id,
+                "image_analysis": image_analysis,
+                "product_id": matched_product["product_id"] if matched_product else "",
+                "product_name": matched_product["name"] if matched_product else "",
+                "priority": "HIGH",
+            }
+            ticket_result = json.loads(db.create_ticket(ticket_payload))
+            ticket_id = ticket_result.get("ticket_id", "created")
+            reply = damaged_image_reply(image_analysis, ticket_id, matched_product)
+            graph.update_state(config, {
+                "customer_name": state_values.get("customer_name") or (customer_details or {}).get("name", "Customer"),
+                "phone_number": phone_no,
+                "account_number": state_values.get("account_number") or (customer_details or {}).get("account_number", "Unknown"),
+                "issue_type": "Damaged product image evidence uploaded.",
+                "intent": "ORDER_DELIVERY_ISSUE",
+                "sentiment": "CALM",
+                "next_agent": "order",
+                "is_verified": state_values.get("is_verified", True),
+                "verification_status": state_values.get("verification_status", "verified"),
+                "verification_action": "continue",
+                "messages": [HumanMessage(content=context_message), AIMessage(content=reply)],
+            })
+            db.save_chat_message(stream_id, phone_no, "agent", reply)
+            if notify_voice:
+                db.enqueue_voice_notification(stream_id, phone_no, reply)
+            return {
+                "status": "success",
+                "file_name": safe_name,
+                "content_type": file.content_type,
+                "attachment_id": attachment_id,
+                "image_analysis": image_analysis,
+                "context_message": context_message,
+                "text": reply,
+                "agent": "Order Agent",
+                "conversation_complete": False,
+            }
+
+        invoke_payload = {
+            "messages": [HumanMessage(content=context_message)],
+            "phone_number": phone_no,
+            "issue_type": "Customer uploaded supporting evidence in chat.",
+            "next_agent": state_values.get("next_agent", "order"),
+            "intent": state_values.get("intent", "ORDER_DELIVERY_ISSUE"),
+            "sentiment": state_values.get("sentiment", "CALM"),
+        }
+        if customer_details:
+            invoke_payload["customer_name"] = customer_details["name"]
+            invoke_payload["account_number"] = customer_details["account_number"]
+        if state_values.get("customer_name"):
+            invoke_payload["customer_name"] = state_values.get("customer_name")
+        if state_values.get("account_number"):
+            invoke_payload["account_number"] = state_values.get("account_number")
+        if state_values.get("is_verified") is not None:
+            invoke_payload["is_verified"] = state_values.get("is_verified")
+            invoke_payload["verification_status"] = state_values.get("verification_status", "verified")
+            invoke_payload["verification_action"] = "continue" if state_values.get("is_verified") else "wait"
+
+        result = graph.invoke(invoke_payload, config=config)
+        last_message = result["messages"][-1]
+        reply = last_message.content if hasattr(last_message, "content") else str(last_message)
+        if kind == "image" and image_analysis:
+            reply = catalog_product_acknowledgement(matched_product, image_analysis)
+            graph.update_state(config, {"messages": [AIMessage(content=reply)]})
+        agent_id = result.get("next_agent", state_values.get("next_agent", "supervisor"))
+        agent_display_names = {
+            "verification": "Verification Agent",
+            "technical": "Technical Agent",
+            "billing": "Billing Agent",
+            "account": "Account Agent",
+            "product": "Product Agent",
+            "order": "Order Agent",
+            "general": "General Support Agent",
+            "supervisor": "GenericAI Orchestrator",
+            "FINISH": "GenericAI",
+        }
+        display_name = agent_display_names.get(agent_id, "GenericAI")
+        db.save_chat_message(stream_id, phone_no, "agent", reply)
+        if notify_voice:
+            db.enqueue_voice_notification(stream_id, phone_no, reply)
+
+        return {
+            "status": "success",
+            "file_name": safe_name,
+            "content_type": file.content_type,
+            "attachment_id": attachment_id,
+            "image_analysis": image_analysis,
+            "context_message": context_message,
+            "text": reply,
+            "agent": display_name,
+            "conversation_complete": agent_id == "FINISH",
+        }
+    except Exception as e:
+        logger.error(f"Error saving chat attachment: {str(e)}")
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
 @app.get("/agents", response_class=HTMLResponse)
 async def agents_page(request: Request):
     frontend_response = frontend_index_response()
@@ -322,14 +691,11 @@ async def request_callback(
 ):
     """Save request to DB and initiate immediate callback via Twilio"""
     try:
-        # Pre-fetch account
-        customer_details = db.get_customer_by_phone(phone_no) if phone_no else None
-        name = customer_details["name"] if customer_details else "Customer"
-        issue_type = "Unknown Issue - Please ask the user to explain their problem."
-
-        # 1. Save to DB
-        request_id = db.create_support_request(name, phone_no, issue_type)
-        logger.info(f"Saved support request #{request_id} for {name}")
+        session = create_support_chat_session(phone_no=phone_no, identifier=phone_no)
+        name = session["name"]
+        issue_type = session["issue_type"]
+        chat_stream_id = session["stream_id"]
+        logger.info(f"Saved support request #{session['request_id']} for {name} (Phone + Chat Mode)")
 
         # 2. Initiate Call via Twilio
         public_url_status = get_public_url_status()
@@ -372,13 +738,15 @@ async def request_callback(
         call_data_store[call_sid] = {
             "customer_name": name,
             "phone_no": phone_no,
-            "issue_type": issue_type
+            "issue_type": issue_type,
+            "chat_stream_id": chat_stream_id,
         }
 
         return {
             "status": "success",
             "message": "Callback initiated. You will receive a call shortly.",
             "call_sid": call_sid,
+            "chat_stream_id": chat_stream_id,
             "from": twilio_phone_number,
         }
 
@@ -402,41 +770,9 @@ async def request_chat(
 ):
     """Initiate a web chat session using LangGraph"""
     try:
-        # Pre-fetch account
-        lookup_value = identifier or phone_no
-        customer_details = db.get_customer_by_identifier(lookup_value) if lookup_value else None
-        if customer_details:
-            phone_no = customer_details["phone_no"]
-        elif not phone_no:
-            phone_no = lookup_value or "Unknown"
-        name = customer_details["name"] if customer_details else "Customer"
-        account_number = customer_details["account_number"] if customer_details else "Unknown"
-        
-        # Inject an unknown issue type to prompt discovery
-        issue_type = "Unknown Issue - Please ask the user to explain their problem."
-
-        request_id = db.create_support_request(name, phone_no, issue_type)
-        logger.info(f"Saved support request #{request_id} for {name} (Chat Mode)")
-
-        stream_id = str(uuid.uuid4())
-        
-        from graph.workflow import graph
-        
-        config = {"configurable": {"thread_id": stream_id}}
-        
-        initial_state = build_verification_state(
-            customer_name=name,
-            phone_number=phone_no,
-            account_number=account_number,
-            customer_identifier=lookup_value,
-        ) | {
-            "issue_type": issue_type,
-            "messages": [],
-        }
-        
-        chat_sessions[stream_id] = initial_state
-
-        return {"status": "success", "stream_id": stream_id}
+        session = create_support_chat_session(phone_no=phone_no, identifier=identifier)
+        logger.info(f"Saved support request #{session['request_id']} for {session['name']} (Chat Mode)")
+        return {"status": "success", "stream_id": session["stream_id"]}
     except Exception as e:
         logger.error(f"Error initiating chat: {str(e)}")
         return JSONResponse(status_code=500, content={"error": str(e)})
@@ -448,7 +784,8 @@ async def chat_endpoint(request: ChatRequestMessage):
     message = request.message
     
     from graph.workflow import graph
-    from langchain_core.messages import HumanMessage
+    from graph.intent_router import is_closing_response, is_damage_order_issue
+    from langchain_core.messages import AIMessage, HumanMessage
     
     config = {"configurable": {"thread_id": stream_id}}
     
@@ -457,8 +794,12 @@ async def chat_endpoint(request: ChatRequestMessage):
         if stream_id in chat_sessions:
             state_update = chat_sessions.pop(stream_id)
             phone_no = state_update.get("phone_number", "Unknown")
+            current_state = graph.get_state(config)
+            state_values = current_state.values if current_state and hasattr(current_state, "values") else {}
+            existing_messages = state_values.get("messages", []) or []
             
             if message == "INIT":
+                state_update["messages"] = existing_messages
                 graph.update_state(config, state_update)
                 if state_update.get("is_verified"):
                     greeting = verification_success_prompt(state_update.get("customer_name"))
@@ -467,6 +808,7 @@ async def chat_endpoint(request: ChatRequestMessage):
                     greeting = verification_prompt()
                     agent_name = "Verification Agent"
                 db.save_chat_message(stream_id, phone_no, "agent", greeting)
+                graph.update_state(config, {"messages": [*existing_messages, AIMessage(content=greeting)]})
                 return {
                     "text": greeting,
                     "agent": agent_name,
@@ -474,8 +816,42 @@ async def chat_endpoint(request: ChatRequestMessage):
                 }
             else:
                 db.save_chat_message(stream_id, phone_no, "user", message)
+                if state_update.get("is_verified") and is_closing_response(message):
+                    reply = "Thank you sir."
+                    graph.update_state(config, {
+                        **state_update,
+                        "next_agent": "general",
+                        "intent": "GENERAL_INQUIRY",
+                        "sentiment": "CALM",
+                        "messages": [*existing_messages, HumanMessage(content=message), AIMessage(content=reply)],
+                    })
+                    db.save_chat_message(stream_id, phone_no, "agent", reply)
+                    return {
+                        "text": reply,
+                        "agent": "General Support Agent",
+                        "conversation_complete": True,
+                    }
+                if state_update.get("is_verified") and is_damage_order_issue(message):
+                    reply = (
+                        "I'm sorry about that, sir. It sounds like the product was received damaged. "
+                        "Please upload a clear photo of the damaged product in the chat panel. "
+                        "Once I receive it, I will check the image and help you with the replacement or return process in the same case."
+                    )
+                    graph.update_state(config, {
+                        **state_update,
+                        "next_agent": "order",
+                        "intent": "ORDER_DELIVERY_ISSUE",
+                        "sentiment": "CALM",
+                        "messages": [*existing_messages, HumanMessage(content=message), AIMessage(content=reply)],
+                    })
+                    db.save_chat_message(stream_id, phone_no, "agent", reply)
+                    return {
+                        "text": reply,
+                        "agent": "Order Agent",
+                        "conversation_complete": False,
+                    }
                 # Pass phone_number explicitly just in case state update dropped it
-                state_update["messages"] = [HumanMessage(content=message)]
+                state_update["messages"] = [*existing_messages, HumanMessage(content=message)]
                 result = graph.invoke(state_update, config=config)
         else:
             # Reliably get phone_no from DB
@@ -496,6 +872,40 @@ async def chat_endpoint(request: ChatRequestMessage):
                 }
             
             db.save_chat_message(stream_id, phone_no, "user", message)
+            if is_closing_response(message):
+                reply = "Thank you sir."
+                graph.update_state(config, {
+                    "messages": [HumanMessage(content=message), AIMessage(content=reply)],
+                    "phone_number": phone_no,
+                    "next_agent": "general",
+                    "intent": "GENERAL_INQUIRY",
+                    "sentiment": "CALM",
+                })
+                db.save_chat_message(stream_id, phone_no, "agent", reply)
+                return {
+                    "text": reply,
+                    "agent": "General Support Agent",
+                    "conversation_complete": True,
+                }
+            if is_damage_order_issue(message):
+                reply = (
+                    "I'm sorry about that, sir. It sounds like the product was received damaged. "
+                    "Please upload a clear photo of the damaged product in the chat panel. "
+                    "Once I receive it, I will check the image and help you with the replacement or return process in the same case."
+                )
+                graph.update_state(config, {
+                    "messages": [HumanMessage(content=message), AIMessage(content=reply)],
+                    "phone_number": phone_no,
+                    "next_agent": "order",
+                    "intent": "ORDER_DELIVERY_ISSUE",
+                    "sentiment": "CALM",
+                })
+                db.save_chat_message(stream_id, phone_no, "agent", reply)
+                return {
+                    "text": reply,
+                    "agent": "Order Agent",
+                    "conversation_complete": False,
+                }
             
             # Explicitly pass phone_number to the graph payload so it's never lost
             invoke_payload = {
@@ -584,6 +994,11 @@ async def history_page(request: Request):
 async def api_get_history():
     history = db.get_chat_history()
     return JSONResponse(history)
+
+@app.get("/api/chat-session/{stream_id}")
+async def api_get_chat_session(stream_id: str):
+    """Return messages for one synced voice/chat support session."""
+    return JSONResponse(db.get_chat_messages_by_stream_id(stream_id))
 
 
 @app.api_route("/twiml", methods=["GET", "POST"])
@@ -708,6 +1123,7 @@ async def websocket_endpoint(websocket: WebSocket):
         customer_name = call_info.get("customer_name", "Customer")
         phone_no = call_info.get("phone_no", "")
         issue_type = call_info.get("issue_type", "General")
+        chat_stream_id = call_info.get("chat_stream_id")
         
         # Pre-fetch customer details based on phone number
         customer_details = db.get_customer_by_phone(phone_no) if phone_no else None
@@ -724,6 +1140,7 @@ async def websocket_endpoint(websocket: WebSocket):
             phone_no,
             account_number,
             call_control_id=call_control_id,
+            graph_thread_id=chat_stream_id,
         )
 
     except Exception as e:
@@ -788,5 +1205,7 @@ if __name__ == "__main__":
     if missing_vars:
         logger.error(f"Missing required environment variables: {missing_vars}")
         exit(1)
+
+    logger.info("Cartesia TTS model: {}", os.getenv("CARTESIA_MODEL", "sonic-3"))
 
     uvicorn.run("server:app", host="0.0.0.0", port=8765, reload=True)

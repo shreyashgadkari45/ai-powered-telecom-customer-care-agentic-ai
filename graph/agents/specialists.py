@@ -109,17 +109,21 @@ def state_modifier(system_prompt: str):
             )
         elif response_mode == "request":
             behavior_rules = (
-                "Voice-call rule: give one brief final answer only. Do not ask 'anything else'.\n"
+                "Voice/chat rule: help the customer complete the request in the same session where possible.\n"
                 "The latest user message is a request or purchase intent, not a complaint.\n"
-                "Do not call it an issue or say it will get resolved soon.\n"
-                "Final answer format: 'Sir, your request for [category] has been shared with our [agent] team and they will assist you soon. Thank you.'\n"
-                "If the exact category is unclear, ask one short question to identify the request.\n\n"
+                "Do not call it an issue unless the user describes a problem.\n"
+                "Use available tools when they can check the customer account, status, ticket, order, plan, bill, or service.\n"
+                "Ask at most one clear follow-up question when required information is missing.\n"
+                "If the request cannot be completed directly, create or explain the next support action and summarize what has been captured.\n\n"
             )
         else:
             behavior_rules = (
-                "Voice-call rule: give one brief final answer only. Do not ask 'anything else'.\n"
-                "Final answer format: 'Sir, your [category] issue has been routed to our [agent] team and will get resolved soon. Thank you.'\n"
-                "If the category is unclear, ask one short question to identify the issue.\n\n"
+                "Voice/chat rule: actively troubleshoot and try to solve the issue in this same session.\n"
+                "Do not stop at a routing confirmation when you can help diagnose, check status, explain the likely cause, or give next steps.\n"
+                "Use available tools when they can check account, service, billing, network, SIM, broadband, order, or ticket status.\n"
+                "Ask at most one focused follow-up question at a time if more detail is needed.\n"
+                "For voice, keep the answer natural and organized: acknowledge the issue, share the check or reasoning, then give the next action.\n"
+                "If the issue cannot be resolved through self-service or tools, create a ticket or explain escalation and summarize the captured issue.\n\n"
             )
 
         context = base_context + behavior_rules
@@ -139,10 +143,10 @@ def create_specialists():
     
     agents = {
         "technical": create_react_agent(llm, tools=memory_tools + t.NETWORK_TOOLS + t.BROADBAND_TOOLS + t.SIM_TOOLS, prompt=state_modifier(technical_prompt), state_schema=TelecomState),
-        "billing": create_react_agent(llm, tools=memory_tools + t.BILLING_TOOLS + t.RECHARGE_TOOLS, prompt=state_modifier(billing_prompt), state_schema=TelecomState),
+        "billing": create_react_agent(llm, tools=memory_tools + t.BILLING_TOOLS + t.RECHARGE_TOOLS + t.ECOMMERCE_TOOLS, prompt=state_modifier(billing_prompt), state_schema=TelecomState),
         "account": create_react_agent(llm, tools=memory_tools + t.ACCOUNT_TOOLS, prompt=state_modifier(account_prompt), state_schema=TelecomState),
-        "product": create_react_agent(llm, tools=memory_tools + t.ACCOUNT_TOOLS + t.TICKETING_TOOLS, prompt=state_modifier(product_prompt), state_schema=TelecomState),
-        "order": create_react_agent(llm, tools=memory_tools + t.TICKETING_TOOLS, prompt=state_modifier(order_prompt), state_schema=TelecomState),
-        "general": create_react_agent(llm, tools=memory_tools + t.ACCOUNT_TOOLS + t.TICKETING_TOOLS, prompt=state_modifier(general_prompt), state_schema=TelecomState),
+        "product": create_react_agent(llm, tools=memory_tools + t.ACCOUNT_TOOLS + t.TICKETING_TOOLS + t.ECOMMERCE_TOOLS, prompt=state_modifier(product_prompt), state_schema=TelecomState),
+        "order": create_react_agent(llm, tools=memory_tools + t.TICKETING_TOOLS + t.ECOMMERCE_TOOLS, prompt=state_modifier(order_prompt), state_schema=TelecomState),
+        "general": create_react_agent(llm, tools=memory_tools + t.ACCOUNT_TOOLS + t.TICKETING_TOOLS + t.ECOMMERCE_TOOLS, prompt=state_modifier(general_prompt), state_schema=TelecomState),
     }
     return agents

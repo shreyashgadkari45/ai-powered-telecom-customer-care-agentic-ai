@@ -63,12 +63,12 @@ function formatClock(value) {
 
 function pageTitle(mode) {
   if (mode === 'voice') {
-    return 'The browser voice bot is active. Chat stays separate unless the customer chooses to type.'
+    return 'Browser voice and chat are synced in one support case. Use chat for account numbers, images, or documents.'
   }
   if (mode === 'chat') {
-    return 'Chat mode is active. Voice stays silent unless the customer starts the microphone.'
+    return 'Chat mode is active for typed support and document sharing.'
   }
-  return 'Phone callback mode is active.'
+  return 'Phone call and browser chat are synced. Use chat for account numbers, images, or documents while the call continues.'
 }
 
 function AppShell({ children }) {
@@ -170,6 +170,8 @@ function SupportPage() {
   const analyserBufferRef = useRef(null)
   const chatWindowRef = useRef(null)
   const shouldStickChatToBottomRef = useRef(true)
+  const syncedMessageIdsRef = useRef(new Set())
+  const syncedMessageFingerprintsRef = useRef(new Set())
 
   const voiceCapabilityText = browserVoiceSupported
     ? speechSynthesisSupported
@@ -177,7 +179,7 @@ function SupportPage() {
       : 'Mic capture is available, spoken replies are limited'
     : 'Browser voice capture is not supported'
 
-  const sessionLabel = voiceStreamId || chatStreamId ? `Voice: ${voiceStreamId || 'Idle'} | Chat: ${chatStreamId || 'Idle'}` : 'Idle'
+  const sessionLabel = chatStreamId || voiceStreamId || 'Idle'
   const voiceButtonLabel = assistantSpeaking
     ? 'Assistant Speaking'
     : isTranscribing
@@ -198,6 +200,8 @@ function SupportPage() {
   function resetWorkspace() {
     setChatMessages([])
     setVoiceMessages([])
+    syncedMessageIdsRef.current = new Set()
+    syncedMessageFingerprintsRef.current = new Set()
     setVoiceStatus('Connect to begin the browser voice session.')
     setCaptionMode('Standby')
     setCurrentAgent('Connecting...')
@@ -210,8 +214,17 @@ function SupportPage() {
   }
 
   function addChannelMessage(channel, message) {
-    const setter = channel === 'voice' ? setVoiceMessages : setChatMessages
-    setter((previous) => [
+    if (message.sender && message.message) {
+      syncedMessageFingerprintsRef.current.add(`${message.sender}|${message.message}`)
+    }
+    if (channel === 'voice' && message.sender === 'user') {
+      setVoiceMessages((previous) => [
+        ...previous,
+        { id: crypto.randomUUID(), createdAt: new Date().toISOString(), ...message },
+      ])
+      return
+    }
+    setChatMessages((previous) => [
       ...previous,
       { id: crypto.randomUUID(), createdAt: new Date().toISOString(), ...message },
     ])
@@ -401,6 +414,13 @@ function SupportPage() {
         setCaptionMode('Live voice capture')
       }
 
+      if (speechDetectedRef.current && now - lastSoundAtRef.current > 1800) {
+        setVoiceStatus('Processing after the customer finished speaking...')
+        setCaptionMode('Processing voice')
+        stopListening(true)
+        return
+      }
+
       if (!speechDetectedRef.current && now - startedAt > 5000) {
         setVoiceStatus('Still listening. Speak clearly, then press the microphone again to send.')
         setCaptionMode('Live voice capture')
@@ -500,10 +520,6 @@ function SupportPage() {
     setCurrentAgent(agentName)
     addChannelMessage(channel, { sender: 'agent', message: replyText, agentName })
 
-    if (channel === 'chat') {
-      return
-    }
-
     setSubtitleSpeaker(agentName)
     setSubtitleText(replyText)
 
@@ -550,17 +566,6 @@ function SupportPage() {
     }
 
     setError('')
-    if (!isVoice) {
-      clearRestartTimer()
-      setVoiceSessionActive(false)
-      stopListening(false)
-      if (speechSynthesisSupported) {
-        window.speechSynthesis.cancel()
-      }
-      setAssistantSpeaking(false)
-      setVoiceStatus('Voice is silent while chat is active.')
-      setCaptionMode('Chat active')
-    }
     addChannelMessage(source, { sender: 'user', message: text })
     setSubtitleSpeaker('Customer')
     setSubtitleText(text)
@@ -573,7 +578,8 @@ function SupportPage() {
         setIsChatReplyPending(true)
       }
       const data = await sendMessageToBackend(text, streamId)
-      await handleAssistantReply(data, isVoice, source)
+      const shouldSpeakChatReply = !isVoice && mode === 'voice' && voiceSessionActiveRef.current
+      await handleAssistantReply(data, isVoice || shouldSpeakChatReply, source)
     } catch (caught) {
       setVoiceStatus('Assistant response failed. Continue in chat or reconnect the session.')
       setCaptionMode('Error')
@@ -584,6 +590,78 @@ function SupportPage() {
       } else {
         setIsChatReplyPending(false)
       }
+    }
+  }
+
+  async function uploadChatAttachment(file, note = '') {
+    if (!file || !chatStreamIdRef.current || isChatReplyPending) {
+      return
+    }
+
+    setError('')
+    const formData = new FormData()
+    formData.append('stream_id', chatStreamIdRef.current)
+    formData.append('file', file)
+    formData.append('note', note)
+    formData.append('notify_voice', mode === 'call' ? 'true' : 'false')
+
+    try {
+      setIsChatReplyPending(true)
+      const upload = await apiRequest('/api/chat-attachment', {
+        method: 'POST',
+        body: formData,
+      })
+      addChannelMessage('chat', {
+        sender: 'user',
+        message: `Uploaded ${upload.file_name}${note ? `\nNote: ${note}` : ''}${
+          upload.image_analysis ? `\nImage read: ${upload.image_analysis}` : ''
+        }`,
+      })
+      if (upload.context_message) {
+        syncedMessageFingerprintsRef.current.add(`user|${upload.context_message}`)
+      }
+      const shouldSpeakChatReply = mode === 'voice' && voiceSessionActiveRef.current
+      await handleAssistantReply(upload, shouldSpeakChatReply, 'chat')
+    } catch (caught) {
+      setError(caught.message)
+    } finally {
+      setIsChatReplyPending(false)
+    }
+  }
+
+  async function syncChatSessionMessages(streamId) {
+    if (!streamId) return
+    if (mode === 'call') return
+    try {
+      const rows = await apiRequest(`/api/chat-session/${encodeURIComponent(streamId)}`)
+      const newMessages = []
+      rows.forEach((row) => {
+        if (row.sender === 'voice_user' || row.sender === 'voice_agent') {
+          return
+        }
+        const stableId = row.id ? String(row.id) : `${row.timestamp}-${row.sender}-${row.message}`
+        const fingerprint = `${row.sender}|${row.message}`
+        if (syncedMessageIdsRef.current.has(stableId) || syncedMessageFingerprintsRef.current.has(fingerprint)) {
+          return
+        }
+        syncedMessageIdsRef.current.add(stableId)
+        syncedMessageFingerprintsRef.current.add(fingerprint)
+        newMessages.push({
+          id: `db-${stableId}`,
+          createdAt: row.timestamp || new Date().toISOString(),
+          sender: row.sender === 'agent' ? 'agent' : 'user',
+          message: row.message,
+          agentName: row.sender === 'agent' ? 'Phone Voice Bot' : undefined,
+        })
+      })
+      if (newMessages.length) {
+        setChatMessages((previous) => [...previous, ...newMessages])
+        const last = newMessages[newMessages.length - 1]
+        setSubtitleSpeaker(last.sender === 'agent' ? last.agentName || 'Phone Voice Bot' : 'Customer')
+        setSubtitleText(last.message)
+      }
+    } catch {
+      // Keep polling quiet; call status already surfaces connection issues.
     }
   }
 
@@ -803,27 +881,25 @@ function SupportPage() {
         formData.append('phone_no', identifier)
         const payload = await apiRequest('/request-callback', { method: 'POST', body: formData })
 
-        setWorkspaceMode('call')
+        resetWorkspace()
+        setWorkspaceMode('support')
         setStepSubtitle(pageTitle('call'))
         setCurrentAgent('Twilio Voice')
+        setVoiceStreamId('')
+        setChatStreamId(payload.chat_stream_id || '')
+        setVoiceSessionActive(false)
         setCallStatusText('Callback initiated. Twilio is preparing the call.')
-        await pollCallStatus(payload.call_sid)
+        void pollCallStatus(payload.call_sid)
         return
       }
 
-      const voiceFormData = new FormData()
-      voiceFormData.append('identifier', identifier)
-      voiceFormData.append('phone_no', identifier)
-      const chatFormData = new FormData()
-      chatFormData.append('identifier', identifier)
-      chatFormData.append('phone_no', identifier)
-      const [voicePayload, chatPayload] = await Promise.all([
-        apiRequest('/request-chat', { method: 'POST', body: voiceFormData }),
-        apiRequest('/request-chat', { method: 'POST', body: chatFormData }),
-      ])
+      const formData = new FormData()
+      formData.append('identifier', identifier)
+      formData.append('phone_no', identifier)
+      const payload = await apiRequest('/request-chat', { method: 'POST', body: formData })
 
-      setVoiceStreamId(voicePayload.stream_id)
-      setChatStreamId(chatPayload.stream_id)
+      setVoiceStreamId(payload.stream_id)
+      setChatStreamId(payload.stream_id)
       setWorkspaceMode('support')
       setVoiceSessionActive(mode === 'voice')
       resetWorkspace()
@@ -843,20 +919,12 @@ function SupportPage() {
         setError('This browser does not support live microphone capture for the voice bot. The chatbot fallback is ready.')
       }
 
-      const [voiceInitData, chatInitData] = await Promise.all([
-        apiRequest('/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ stream_id: voicePayload.stream_id, message: 'INIT' }),
-        }),
-        apiRequest('/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ stream_id: chatPayload.stream_id, message: 'INIT' }),
-        }),
-      ])
-      await handleAssistantReply(chatInitData, false, 'chat')
-      await handleAssistantReply(voiceInitData, mode === 'voice', 'voice')
+      const initData = await apiRequest('/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stream_id: payload.stream_id, message: 'INIT' }),
+      })
+      await handleAssistantReply(initData, mode === 'voice', 'voice')
     } catch (caught) {
       setError(caught.message)
       setWorkspaceMode('idle')
@@ -887,6 +955,17 @@ function SupportPage() {
       void ensureCallModeReady()
     }
   }, [mode])
+
+  useEffect(() => {
+    if (mode !== 'call' || !chatStreamId || workspaceMode !== 'support') {
+      return undefined
+    }
+    void syncChatSessionMessages(chatStreamId)
+    const timer = window.setInterval(() => {
+      void syncChatSessionMessages(chatStreamId)
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [mode, chatStreamId, workspaceMode])
 
   useEffect(() => {
     if (!chatMessages.length || !shouldStickChatToBottomRef.current) {
@@ -947,7 +1026,7 @@ function SupportPage() {
 
       {error ? <div className="error-banner">{error}</div> : null}
 
-      {workspaceMode === 'call' ? (
+      {mode === 'call' && workspaceMode === 'support' ? (
         <section className="panel call-panel">
           <div>
             <h3 className="section-title">Phone Callback Status</h3>
@@ -964,7 +1043,9 @@ function SupportPage() {
               <div>
                 <h3 className="section-title">Browser Voice Assistant</h3>
                 <p className="section-copy">
-                  Press the microphone to start or stop voice capture. Chat stays separate.
+                  {mode === 'call'
+                    ? 'The phone call is live through Twilio. Use chat below for account numbers, images, and documents.'
+                    : 'Press the microphone to start or stop voice capture. Chat stays synced with the same case.'}
                 </p>
               </div>
             </div>
@@ -1011,7 +1092,9 @@ function SupportPage() {
                 </button>
                 <h4>Talk to GenericAI</h4>
                 <p>
-                  Press the microphone, speak, then press it again to send. The voice bot replies only to voice.
+                  {mode === 'call'
+                    ? 'Continue speaking on the phone. The chat panel can support the same conversation.'
+                    : 'Press the microphone, speak, then press it again to send. Chat can support the same conversation.'}
                 </p>
               </div>
               <div className="subtitle-strip">
@@ -1025,7 +1108,7 @@ function SupportPage() {
             <div>
               <h3 className="section-title">Chatbot Fallback</h3>
               <p className="section-copy">
-                Chat has its own separate support conversation.
+                Send account numbers, text details, images, or documents for the same support case.
               </p>
             </div>
             <div className="chat-window" ref={chatWindowRef} onScroll={updateChatStickiness}>
@@ -1066,6 +1149,7 @@ function SupportPage() {
             <div className="chat-compose">
               <ChatComposer
                 onSend={(text) => void sendUserMessage(text, 'chat')}
+                onUpload={(file, note) => void uploadChatAttachment(file, note)}
                 disabled={!chatStreamId || isConnecting || chatConversationComplete}
                 pending={isChatReplyPending}
               />
@@ -1097,39 +1181,75 @@ function ChatBotAvatar() {
   )
 }
 
-function ChatComposer({ onSend, disabled, pending }) {
+function ChatComposer({ onSend, onUpload, disabled, pending }) {
   const [text, setText] = useState('')
+  const [selectedFile, setSelectedFile] = useState(null)
+  const [fileNote, setFileNote] = useState('')
+
+  function sendText() {
+    const trimmed = text.trim()
+    if (!trimmed) return
+    setText('')
+    onSend(trimmed)
+  }
+
+  function sendFile() {
+    if (!selectedFile || !onUpload) return
+    const note = fileNote.trim()
+    setSelectedFile(null)
+    setFileNote('')
+    onUpload(selectedFile, note)
+  }
 
   return (
-    <div className="composer-row">
-      <input
-        value={text}
-        onChange={(event) => setText(event.target.value)}
-        placeholder={pending ? 'Assistant is replying...' : 'Type here if voice needs backup...'}
-        disabled={disabled || pending}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey) {
-            event.preventDefault()
-            const trimmed = text.trim()
-            if (!trimmed) return
-            setText('')
-            onSend(trimmed)
-          }
-        }}
-      />
-      <button
-        type="button"
-        className="primary-button"
-        disabled={disabled || pending || !text.trim()}
-        onClick={() => {
-          const trimmed = text.trim()
-          if (!trimmed) return
-          setText('')
-          onSend(trimmed)
-        }}
-      >
-        {pending ? 'Sending...' : 'Send'}
-      </button>
+    <div className="composer-stack">
+      <div className="composer-row">
+        <input
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          placeholder={pending ? 'Assistant is replying...' : 'Type account number or support details...'}
+          disabled={disabled || pending}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.shiftKey) {
+              event.preventDefault()
+              sendText()
+            }
+          }}
+        />
+        <button
+          type="button"
+          className="primary-button"
+          disabled={disabled || pending || !text.trim()}
+          onClick={sendText}
+        >
+          {pending ? 'Sending...' : 'Send'}
+        </button>
+      </div>
+      <div className="attachment-row">
+        <label className="file-picker">
+          <input
+            type="file"
+            accept="image/*,.pdf,.doc,.docx"
+            disabled={disabled || pending}
+            onChange={(event) => setSelectedFile(event.target.files?.[0] || null)}
+          />
+          Choose File
+        </label>
+        <input
+          value={fileNote}
+          onChange={(event) => setFileNote(event.target.value)}
+          placeholder={selectedFile ? selectedFile.name : 'Optional note for uploaded image/document'}
+          disabled={disabled || pending || !selectedFile}
+        />
+        <button
+          type="button"
+          className="ghost-button"
+          disabled={disabled || pending || !selectedFile}
+          onClick={sendFile}
+        >
+          Upload
+        </button>
+      </div>
     </div>
   )
 }

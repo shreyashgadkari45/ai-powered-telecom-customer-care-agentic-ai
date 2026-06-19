@@ -15,6 +15,7 @@ jinja2
 python-multipart
 aiofiles
 pypdf
+psycopg[binary]
 langgraph
 langchain
 langchain-groq

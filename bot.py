@@ -5,8 +5,10 @@
 #
 
 import datetime
+import asyncio
 import io
 import os
+import re
 import sys
 import time
 import wave
@@ -15,7 +17,7 @@ import json
 import aiofiles
 from dotenv import load_dotenv
 from fastapi import WebSocket
-from graph.intent_router import classify_issue, normalize_issue_text
+from graph.intent_router import classify_issue, is_closing_response, is_damage_order_issue, normalize_issue_text
 from loguru import logger
 import db
 from verification import (
@@ -32,7 +34,7 @@ from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
-from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.frames.frames import (
     EndFrame,
     InterimTranscriptionFrame,
@@ -74,15 +76,15 @@ def offline_specialist_reply(customer_message: str) -> str:
 
 def specialist_final_reply(agent: str | None) -> str:
     if agent == "technical":
-        return "Sir, your technical issue has been routed to our Technical Support team and will get resolved soon. Thank you."
+        return "Sir, I understand this is a technical issue. Please tell me what you see on the screen, when it started, and whether it happens every time, so I can help troubleshoot it."
     if agent == "billing":
-        return "Sir, your billing issue has been routed to our Billing Support team and will get resolved soon. Thank you."
+        return "Sir, I understand this is a billing issue. Please tell me the charge, bill, payment, or refund detail you want checked, and I will guide you."
     if agent == "account":
-        return "Sir, your account issue has been routed to our Account Support team and will get resolved soon. Thank you."
+        return "Sir, I understand this is an account issue. Please tell me whether it is login, password, verification, blocked account, or profile update."
     if agent == "product":
-        return "Sir, your product or service issue has been routed to our Product Support team and will get resolved soon. Thank you."
+        return "Sir, I understand this is about a product or service. Please tell me whether you want activation, cancellation, upgrade, downgrade, or help with a feature."
     if agent == "order":
-        return "Sir, your order issue has been routed to our Order Support team and will get resolved soon. Thank you."
+        return "Sir, I understand this is an order issue. Please tell me whether it is delivery delay, tracking, return, replacement, wrong item, or damaged item."
     return "Please tell me if your issue is related to technical support, billing, account, product, or order."
 
 def category_options_prompt(agent: str) -> str:
@@ -107,7 +109,42 @@ def is_category_only_message(message: str, agent: str | None) -> bool:
     return bool(agent and normalized in category_terms.get(agent, set()))
 
 def category_question_prompt() -> str:
-    return "Please tell me if your issue is related to technical support, billing, account, product, or order."
+    return "Sure sir. Please describe what happened in your own words, and I will help you from there."
+
+def closing_prompt() -> str:
+    return "Thank you sir."
+
+def damaged_product_prompt() -> str:
+    return (
+        "I'm sorry about that, sir. It sounds like the product was received damaged. "
+        "Please upload a clear photo of the damaged product in the chat panel. "
+        "Once I receive it, I will check the image and help you with the replacement or return process in the same case."
+    )
+
+def extract_order_id(message: str) -> str | None:
+    match = re.search(r"\bORD[0-9]{4,}\b", message, flags=re.IGNORECASE)
+    return match.group(0).upper() if match else None
+
+def is_cancel_intent(message: str) -> bool:
+    normalized = normalize_issue_text(message)
+    return "cancel" in normalized and any(word in normalized for word in ("product", "order", "item", "parcel", "package"))
+
+def is_replace_intent(message: str) -> bool:
+    normalized = normalize_issue_text(message)
+    return any(word in normalized for word in ("replace", "replacement", "exchange")) and any(word in normalized for word in ("product", "order", "item", "parcel", "package"))
+
+def is_buy_product_intent(message: str) -> bool:
+    normalized = normalize_issue_text(message)
+    return any(phrase in normalized for phrase in ("buy", "purchase", "new product", "wanted to buy", "wnated to buy"))
+
+def cancellation_start_prompt() -> str:
+    return "Sure sir, I can help with cancellation. Please share your Order ID and the reason for cancellation."
+
+def replacement_start_prompt() -> str:
+    return "Sure sir, I can help with replacement. Please share your Order ID and tell me what is wrong with the product."
+
+def buy_product_prompt() -> str:
+    return "Sure sir. What type of product are you looking for, and what is your budget?"
 
 def is_incomplete_filler_message(message: str) -> bool:
     normalized = normalize_issue_text(message)
@@ -147,8 +184,32 @@ class LangGraphProcessor(FrameProcessor):
         self.last_processed_at = 0.0
         self.issue_handled = False
         self.pending_category = None
+        self.pending_order_action = None
+        self.pending_order_id = None
         self.asked_category_question = False
         self.ignore_transcripts_until = 0.0
+        self.speaking_lock = asyncio.Lock()
+
+    def save_user_turn(self, message: str) -> None:
+        try:
+            db.save_chat_message(self.stream_id, self.phone_no or "Unknown", "voice_user", message)
+        except Exception as e:
+            logger.warning(f"Unable to save synced voice user turn: {e}")
+
+    def save_agent_turn(self, message: str) -> None:
+        try:
+            db.save_chat_message(self.stream_id, self.phone_no or "Unknown", "voice_agent", message)
+        except Exception as e:
+            logger.warning(f"Unable to save synced voice agent turn: {e}")
+
+    async def speak_and_save(self, text: str, direction) -> None:
+        async with self.speaking_lock:
+            print(f"\n[TTS] Bot replied: {text}")
+            self.save_agent_turn(text)
+            await self.push_frame(LLMFullResponseStartFrame(), direction)
+            await self.push_frame(TextFrame(text=text), direction)
+            await self.push_frame(LLMFullResponseEndFrame(), direction)
+            self.ignore_transcripts_until = time.monotonic() + 2.0
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
@@ -160,9 +221,6 @@ class LangGraphProcessor(FrameProcessor):
         if isinstance(frame, TranscriptionFrame) or isinstance(frame, TextFrame):
             customer_message = frame.text.strip()
             if not customer_message:
-                return
-            if self.issue_handled:
-                logger.debug(f"Ignoring transcription after issue was handled: {customer_message}")
                 return
             normalized_message = normalize_issue_text(customer_message)
             now = time.monotonic()
@@ -212,6 +270,9 @@ class LangGraphProcessor(FrameProcessor):
                     if self.is_verified
                     else verification_prompt()
                 )
+                current_state = graph.get_state(config)
+                state_values = current_state.values if current_state and hasattr(current_state, "values") else {}
+                existing_messages = state_values.get("messages", []) or []
                 graph.update_state(config, {
                     "customer_name": self.customer_name,
                     "phone_number": self.phone_no,
@@ -221,16 +282,18 @@ class LangGraphProcessor(FrameProcessor):
                     "is_verified": self.is_verified,
                     "verification_status": self.verification_status,
                     "verification_action": "wait",
-                    "messages": [AIMessage(content=greeting)],
+                    "messages": [*existing_messages, AIMessage(content=greeting)],
                 })
                 logger.info(f"Seeded call state for stream {self.stream_id}")
                 print(f"\n[TTS] Bot replied: {greeting}")
+                self.save_agent_turn(greeting)
                 await self.push_frame(LLMFullResponseStartFrame(), direction)
                 await self.push_frame(TextFrame(text=greeting), direction)
                 await self.push_frame(LLMFullResponseEndFrame(), direction)
-                self.ignore_transcripts_until = time.monotonic() + 1.0
+                self.ignore_transcripts_until = time.monotonic() + 2.0
                 return
             else:
+                self.save_user_turn(customer_message)
                 state_update = {
                     "customer_name": self.customer_name,
                     "phone_number": self.phone_no,
@@ -242,6 +305,22 @@ class LangGraphProcessor(FrameProcessor):
                     "verification_action": "continue" if self.is_verified else "wait",
                     "messages": [HumanMessage(content=customer_message)]
                 }
+                if self.is_verified and is_closing_response(customer_message):
+                    final_response = closing_prompt()
+                    graph.update_state(config, {
+                        **state_update,
+                        "next_agent": "general",
+                        "intent": "GENERAL_INQUIRY",
+                        "sentiment": "CALM",
+                        "messages": [HumanMessage(content=customer_message), AIMessage(content=final_response)],
+                    })
+                    print(f"\n[TTS] Bot replied: {final_response}")
+                    self.save_agent_turn(final_response)
+                    await self.push_frame(LLMFullResponseStartFrame(), direction)
+                    await self.push_frame(TextFrame(text=final_response), direction)
+                    await self.push_frame(LLMFullResponseEndFrame(), direction)
+                    await self.push_frame(EndFrame(), direction)
+                    return
                 if not self.is_verified:
                     customer, matched_identifier = resolve_customer(
                         identifier=customer_message,
@@ -277,23 +356,150 @@ class LangGraphProcessor(FrameProcessor):
                         "messages": [HumanMessage(content=customer_message), AIMessage(content=final_response)],
                     })
                     print(f"\n[TTS] Bot replied: {final_response}")
+                    self.save_agent_turn(final_response)
                     await self.push_frame(LLMFullResponseStartFrame(), direction)
                     await self.push_frame(TextFrame(text=final_response), direction)
                     await self.push_frame(LLMFullResponseEndFrame(), direction)
-                    self.ignore_transcripts_until = time.monotonic() + 1.0
+                    self.ignore_transcripts_until = time.monotonic() + 2.0
+                    return
+                order_id = extract_order_id(customer_message)
+                normalized_for_action = normalize_issue_text(customer_message)
+                if self.pending_order_action:
+                    if order_id:
+                        self.pending_order_id = order_id
+                        final_response = (
+                            "Thank you sir. May I know the reason for cancellation?"
+                            if self.pending_order_action == "cancel"
+                            else "Thank you sir. Please tell me the reason for replacement."
+                        )
+                        await self.speak_and_save(final_response, direction)
+                        return
+
+                    if self.pending_order_id and self.pending_order_action == "cancel":
+                        result = json.loads(db.cancel_order(self.pending_order_id))
+                        if result.get("success"):
+                            final_response = (
+                                f"Your order {result['order_id']} has been cancelled successfully. "
+                                f"Refund Amount: Rs.{result.get('refund_amount', 0)}. "
+                                f"Expected Refund Date: {result.get('expected_refund_date', 'Within 5 business days')}. "
+                                "Is there anything else I can help you with?"
+                            )
+                        else:
+                            final_response = f"I'm sorry sir. {result.get('message', 'This order cannot be cancelled right now.')} Is there anything else I can help you with?"
+                        self.pending_order_action = None
+                        self.pending_order_id = None
+                        await self.speak_and_save(final_response, direction)
+                        return
+
+                    if self.pending_order_id and self.pending_order_action == "replace":
+                        order = json.loads(db.get_order_details(self.pending_order_id))
+                        if order.get("found"):
+                            products = json.loads(db.search_products(category=order.get("product_category", ""), max_price=None)).get("products", [])
+                            suggestions = [
+                                f"{idx + 1}. {product['name']} - Rs.{product['price']}"
+                                for idx, product in enumerate(products[:3])
+                                if product.get("product_id") != order.get("product_id")
+                            ]
+                            suggestion_text = " ".join(suggestions) if suggestions else "I could not find a close replacement option in stock."
+                            final_response = (
+                                f"Thank you sir. I checked your order {self.pending_order_id}. "
+                                f"The original product is {order.get('product_name')}. "
+                                f"For replacement, I can suggest: {suggestion_text} "
+                                "Please confirm which option you prefer, or upload a product image if the item is damaged."
+                            )
+                        else:
+                            final_response = "I could not find that Order ID, sir. Please check and share the correct Order ID."
+                        self.pending_order_action = None
+                        self.pending_order_id = None
+                        await self.speak_and_save(final_response, direction)
+                        return
+
+                if is_cancel_intent(customer_message):
+                    self.pending_order_action = "cancel"
+                    self.pending_order_id = order_id
+                    final_response = (
+                        "Thank you sir. May I know the reason for cancellation?"
+                        if order_id
+                        else cancellation_start_prompt()
+                    )
+                    graph.update_state(config, {
+                        **state_update,
+                        "next_agent": "order",
+                        "intent": "ORDER_DELIVERY_ISSUE",
+                        "sentiment": "CALM",
+                        "messages": [HumanMessage(content=customer_message), AIMessage(content=final_response)],
+                    })
+                    await self.speak_and_save(final_response, direction)
+                    return
+
+                if is_replace_intent(customer_message):
+                    self.pending_order_action = "replace"
+                    self.pending_order_id = order_id
+                    final_response = (
+                        "Thank you sir. Please tell me the reason for replacement."
+                        if order_id
+                        else replacement_start_prompt()
+                    )
+                    graph.update_state(config, {
+                        **state_update,
+                        "next_agent": "order",
+                        "intent": "ORDER_DELIVERY_ISSUE",
+                        "sentiment": "CALM",
+                        "messages": [HumanMessage(content=customer_message), AIMessage(content=final_response)],
+                    })
+                    await self.speak_and_save(final_response, direction)
+                    return
+
+                if is_buy_product_intent(customer_message) and not any(word in normalized_for_action for word in ("smartwatch", "headphone", "shoe", "speaker", "phone", "under", "budget", "rs", "rupee")):
+                    final_response = buy_product_prompt()
+                    graph.update_state(config, {
+                        **state_update,
+                        "next_agent": "product",
+                        "intent": "PRODUCT_SERVICE_ISSUE",
+                        "sentiment": "CALM",
+                        "messages": [HumanMessage(content=customer_message), AIMessage(content=final_response)],
+                    })
+                    await self.speak_and_save(final_response, direction)
+                    return
+
+                if is_damage_order_issue(customer_message):
+                    final_response = damaged_product_prompt()
+                    graph.update_state(config, {
+                        **state_update,
+                        "next_agent": "order",
+                        "intent": "ORDER_DELIVERY_ISSUE",
+                        "sentiment": "CALM",
+                        "messages": [HumanMessage(content=customer_message), AIMessage(content=final_response)],
+                    })
+                    print(f"\n[TTS] Bot replied: {final_response}")
+                    self.save_agent_turn(final_response)
+                    await self.push_frame(LLMFullResponseStartFrame(), direction)
+                    await self.push_frame(TextFrame(text=final_response), direction)
+                    await self.push_frame(LLMFullResponseEndFrame(), direction)
+                    self.ignore_transcripts_until = time.monotonic() + 2.0
                     return
                 if self.pending_category:
-                    final_response = specialist_final_reply(self.pending_category)
-                    self.issue_handled = True
+                    state_update["issue_type"] = f"{self.pending_category}: {customer_message}"
+                    graph.update_state(config, state_update | {
+                        "next_agent": self.pending_category,
+                        "messages": [HumanMessage(content=customer_message)],
+                    })
+                    result = await asyncio.to_thread(graph.invoke, state_update | {
+                        "next_agent": self.pending_category,
+                        "messages": [HumanMessage(content=customer_message)],
+                    }, config)
+                    final_response = result["messages"][-1].content
+                    pending_category = self.pending_category
+                    self.pending_category = None
                     logger.info(
-                        f"Handled pending {self.pending_category} detail for stream {self.stream_id}: {customer_message}"
+                        f"Handled pending {pending_category} detail for stream {self.stream_id}: {customer_message}"
                     )
                     print(f"\n[TTS] Bot replied: {final_response}")
+                    self.save_agent_turn(final_response)
                     await self.push_frame(LLMFullResponseStartFrame(), direction)
                     await self.push_frame(TextFrame(text=final_response), direction)
                     await self.push_frame(LLMFullResponseEndFrame(), direction)
-                    self.ignore_transcripts_until = time.monotonic() + 1.0
-                    await self.push_frame(EndFrame(), direction)
+                    self.ignore_transcripts_until = time.monotonic() + 2.0
                     return
 
                 local_route = classify_issue(customer_message)
@@ -306,10 +512,11 @@ class LangGraphProcessor(FrameProcessor):
                             f"Asked follow-up options for {self.pending_category} in stream {self.stream_id}"
                         )
                         print(f"\n[TTS] Bot replied: {final_response}")
+                        self.save_agent_turn(final_response)
                         await self.push_frame(LLMFullResponseStartFrame(), direction)
                         await self.push_frame(TextFrame(text=final_response), direction)
                         await self.push_frame(LLMFullResponseEndFrame(), direction)
-                        self.ignore_transcripts_until = time.monotonic() + 1.0
+                        self.ignore_transcripts_until = time.monotonic() + 2.0
                         return
 
                     if local_route["next_agent"] == "general":
@@ -317,37 +524,28 @@ class LangGraphProcessor(FrameProcessor):
                         self.asked_category_question = True
                         logger.info(f"Asked category question for stream {self.stream_id}: {customer_message}")
                         print(f"\n[TTS] Bot replied: {final_response}")
+                        self.save_agent_turn(final_response)
                         await self.push_frame(LLMFullResponseStartFrame(), direction)
                         await self.push_frame(TextFrame(text=final_response), direction)
                         await self.push_frame(LLMFullResponseEndFrame(), direction)
-                        self.ignore_transcripts_until = time.monotonic() + 1.0
+                        self.ignore_transcripts_until = time.monotonic() + 2.0
                         return
 
-                    final_response = offline_specialist_reply(customer_message)
-                    logger.info(
-                        f"Handled with local {local_route['next_agent']} route for stream {self.stream_id}: {customer_message}"
-                    )
+                    state_update = state_update | local_route
+
+                if not local_route:
+                    final_response = category_question_prompt()
+                    self.asked_category_question = True
+                    logger.info(f"Asked category question for unclassified stream {self.stream_id}: {customer_message}")
                     print(f"\n[TTS] Bot replied: {final_response}")
+                    self.save_agent_turn(final_response)
                     await self.push_frame(LLMFullResponseStartFrame(), direction)
                     await self.push_frame(TextFrame(text=final_response), direction)
                     await self.push_frame(LLMFullResponseEndFrame(), direction)
-                    if local_route["next_agent"] != "general":
-                        self.issue_handled = True
-                        await self.push_frame(EndFrame(), direction)
+                    self.ignore_transcripts_until = time.monotonic() + 2.0
                     return
-
-                final_response = category_question_prompt()
-                self.asked_category_question = True
-                logger.info(f"Asked category question for unclassified stream {self.stream_id}: {customer_message}")
-                print(f"\n[TTS] Bot replied: {final_response}")
-                await self.push_frame(LLMFullResponseStartFrame(), direction)
-                await self.push_frame(TextFrame(text=final_response), direction)
-                await self.push_frame(LLMFullResponseEndFrame(), direction)
-                self.ignore_transcripts_until = time.monotonic() + 1.0
-                return
             
             try:
-                import asyncio
                 # Run the synchronous graph.invoke in a separate thread so we don't block the Pipecat audio event loop
                 result = await asyncio.to_thread(graph.invoke, state_update, config)
                 final_response = result["messages"][-1].content
@@ -358,16 +556,15 @@ class LangGraphProcessor(FrameProcessor):
                     final_response = final_response.replace("[END_CALL]", "").strip()
                 else:
                     end_call = True
-                self.issue_handled = True
 
                 print(f"\n[TTS] Bot replied: {final_response}")
+                self.save_agent_turn(final_response)
                 
                 await self.push_frame(LLMFullResponseStartFrame(), direction)
                 await self.push_frame(TextFrame(text=final_response), direction)
                 await self.push_frame(LLMFullResponseEndFrame(), direction)
                 
-                if end_call:
-                    await self.push_frame(EndFrame(), direction)
+                self.ignore_transcripts_until = time.monotonic() + 2.0
                 
             except Exception as e:
                 logger.error(f"Error invoking graph: {e}")
@@ -379,13 +576,41 @@ class LangGraphProcessor(FrameProcessor):
                 else:
                     error_msg = "I'm sorry, I am having trouble connecting to my backend systems right now."
                 print(f"\n[TTS] Bot replied: {error_msg}")
+                self.save_agent_turn(error_msg)
                 await self.push_frame(LLMFullResponseStartFrame(), direction)
                 await self.push_frame(TextFrame(text=error_msg), direction)
                 await self.push_frame(LLMFullResponseEndFrame(), direction)
-                if self.issue_handled:
-                    await self.push_frame(EndFrame(), direction)
         else:
             await self.push_frame(frame, direction)
+
+async def speak_pending_chat_notifications(
+    langgraph_proc: LangGraphProcessor,
+    stop_event: asyncio.Event,
+):
+    while not stop_event.is_set():
+        try:
+            notifications = await asyncio.to_thread(
+                db.claim_pending_voice_notifications,
+                langgraph_proc.stream_id,
+            )
+            for notification in notifications:
+                message = notification.get("message", "").strip()
+                if message:
+                    logger.info(
+                        "Speaking chat upload notification #{} for stream {}",
+                        notification.get("id"),
+                        langgraph_proc.stream_id,
+                    )
+                    await langgraph_proc.speak_and_save(message, FrameDirection.DOWNSTREAM)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Unable to speak pending chat notification: {e}")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=1.5)
+        except asyncio.TimeoutError:
+            pass
+
 
 async def save_audio(server_name: str, audio: bytes, sample_rate: int, num_channels: int):
     """
@@ -413,7 +638,8 @@ async def save_audio(server_name: str, audio: bytes, sample_rate: int, num_chann
 async def run_bot(websocket_client: WebSocket, stream_id: str, testing: bool,
                   customer_name: str, issue_type: str, phone_no: str, account_number: str = "Unknown",
                   call_control_id: str = None, api_key: str = None,
-                  inbound_encoding: str = "PCMU", outbound_encoding: str = "PCMU"):
+                  inbound_encoding: str = "PCMU", outbound_encoding: str = "PCMU",
+                  graph_thread_id: str = None):
     """
     Runs the AI interview bot, handling WebSocket communication, STT, LLM, and TTS.
     It also manages conversation logging and audio recording.
@@ -427,8 +653,8 @@ async def run_bot(websocket_client: WebSocket, stream_id: str, testing: bool,
             vad_enabled=True,
             vad_analyzer=SileroVADAnalyzer(
                 params=VADParams(
-                    stop_secs=1.5,
-                    confidence=0.5,
+                    stop_secs=2.2,
+                    confidence=0.65,
                 )
             ),
             vad_audio_passthrough=True, # Pass VAD audio to STT
@@ -445,6 +671,7 @@ async def run_bot(websocket_client: WebSocket, stream_id: str, testing: bool,
     deepgram_api_key = os.getenv("DEEPGRAM_API_KEY")
     cartesia_api_key = os.getenv("CARTESIA_API_KEY")
     cartesia_voice_id = os.getenv("CARTESIA_VOICE_ID")
+    cartesia_model = os.getenv("CARTESIA_MODEL", "sonic-3")
 
     if not deepgram_api_key:
         logger.error("DEEPGRAM_API_KEY environment variable is missing.")
@@ -455,6 +682,11 @@ async def run_bot(websocket_client: WebSocket, stream_id: str, testing: bool,
     if not cartesia_voice_id:
         logger.error("CARTESIA_VOICE_ID environment variable is missing.")
         raise ValueError("CARTESIA_VOICE_ID environment variable is required.")
+    logger.info(
+        "Using Cartesia TTS model={} with voice id ending in ...{}",
+        cartesia_model,
+        cartesia_voice_id[-6:] if len(cartesia_voice_id) >= 6 else cartesia_voice_id,
+    )
 
     stt = DeepgramSTTService(
         api_key=deepgram_api_key,
@@ -462,7 +694,7 @@ async def run_bot(websocket_client: WebSocket, stream_id: str, testing: bool,
         settings=DeepgramSTTService.Settings(
             model="nova-2",
             language="en-IN",
-            endpointing=1000,
+            endpointing=1800,
         ),
     )
 
@@ -470,14 +702,15 @@ async def run_bot(websocket_client: WebSocket, stream_id: str, testing: bool,
         api_key=cartesia_api_key,
         sample_rate=8000,
         settings=CartesiaTTSService.Settings(
-            model="sonic-3.5",
+            model=cartesia_model,
             voice=cartesia_voice_id,
             language="en",
         ),
         push_silence_after_stop=True,
     )
 
-    langgraph_proc = LangGraphProcessor(stream_id, customer_name, phone_no, account_number, issue_type)
+    conversation_thread_id = graph_thread_id or stream_id
+    langgraph_proc = LangGraphProcessor(conversation_thread_id, customer_name, phone_no, account_number, issue_type)
 
     # AudioBufferProcessor captures all audio passing through it
     audiobuffer = AudioBufferProcessor(user_continuous_stream=not testing)
@@ -500,9 +733,11 @@ async def run_bot(websocket_client: WebSocket, stream_id: str, testing: bool,
         params=PipelineParams(
             audio_in_sample_rate=8000, # Twilio audio input sample rate
             audio_out_sample_rate=8000, # Twilio audio output sample rate
-            allow_interruptions=True, # Allow bot to be interrupted by user speech
+            allow_interruptions=False, # Keep phone replies from cutting into partial customer speech.
         ),
     )
+    notification_stop_event = asyncio.Event()
+    notification_task = None
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
@@ -510,8 +745,13 @@ async def run_bot(websocket_client: WebSocket, stream_id: str, testing: bool,
         Handler for when the WebSocket client (Twilio) connects.
         Starts audio recording and kicks off the conversation.
         """
+        nonlocal notification_task
         await audiobuffer.start_recording()
         logger.debug("Sending initial context frame to LLM to kick off conversation.")
+        notification_stop_event.clear()
+        notification_task = asyncio.create_task(
+            speak_pending_chat_notifications(langgraph_proc, notification_stop_event)
+        )
         # Sending an INIT frame triggers LangGraph to generate its first response
         await task.queue_frames([TranscriptionFrame(text="INIT", user_id="user", timestamp="0")])
 
@@ -523,16 +763,23 @@ async def run_bot(websocket_client: WebSocket, stream_id: str, testing: bool,
         Saves any remaining buffered audio and the full conversation log.
         """
         logger.info("Client disconnected. Audio chunks are being saved in the 'recordings' directory.")
+        notification_stop_event.set()
+        if notification_task:
+            notification_task.cancel()
+            try:
+                await notification_task
+            except asyncio.CancelledError:
+                pass
         
         # Save conversation log to JSON file
         # The stream_id provides a unique identifier for each call session
         conversation_filename = os.path.join(
             CONVERSATION_LOG_DIR,
-            f"conversation_{stream_id}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            f"conversation_{conversation_thread_id}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
         )
         try:
             from graph.workflow import graph
-            config = {"configurable": {"thread_id": stream_id}}
+            config = {"configurable": {"thread_id": conversation_thread_id}}
             state = graph.get_state(config)
             
             # Extract messages and serialize to dicts

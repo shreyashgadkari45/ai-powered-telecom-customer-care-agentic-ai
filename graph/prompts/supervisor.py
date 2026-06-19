@@ -20,5 +20,6 @@ Accuracy rules:
 8. Do not assume a specific industry unless the user gives one.
 9. General handles vague phrases, greetings, goodbyes, escalation requests, and unrelated non-service questions.
 10. If the user asks general knowledge or off-topic questions, do not treat them as product or service issues.
-11. For voice calls, specialists should give one brief response and end.
+11. For voice calls, specialists should listen to the full issue, respond after the customer finishes, and continue professionally until the issue is solved or the customer says there is no other issue.
+12. If precise typed data or an image/document is needed, tell the customer to send it in chat and continue the same case.
 Return the most specific route. If unclear, use general."""

@@ -8,7 +8,7 @@ This project allows customers to log a support issue (e.g., Network, Call Droppi
 ## Features
 
 - **Immediate AI Callback:** Instantly triggers an outbound Twilio voice call upon form submission.
-- **SQLite Database Integration:** Automatically logs all customer support requests (Name, Phone, Issue Type, Status) to a local SQLite database (`customer_care.db`).
+- **PostgreSQL-ready Database Integration:** Logs customer support requests, chat history, products, orders, and voice notifications through a database layer that supports PostgreSQL via `DATABASE_URL` and falls back to local SQLite for development.
 - **Context-Aware AI Agent:** Uses **Groq** (LLaMA 3.3) to power conversational logic, and **Cartesia** for realistic TTS. The AI knows the customer's name and issue before the call even starts.
 - **Tamil Language Support:** The AI customer service agent interacts entirely in Tamil to provide a localized experience.
 - **Glassmorphism UI:** A beautiful, responsive, single-page web interface for logging support tickets.
@@ -18,7 +18,7 @@ This project allows customers to log a support issue (e.g., Network, Call Droppi
 - **Backend:** Python 3.12, FastAPI, Uvicorn
 - **AI Framework:** Pipecat 1.2.1
 - **Telephony:** Twilio (Voice API)
-- **Database:** SQLite3
+- **Database:** PostgreSQL for app data, with local SQLite fallback for development
 - **LLM:** Groq (`llama-3.3-70b-versatile`)
 - **Speech-to-Text (STT):** Deepgram
 - **Text-to-Speech (TTS):** Cartesia
@@ -53,7 +53,12 @@ This project allows customers to log a support issue (e.g., Network, Call Droppi
    CARTESIA_VOICE_ID=your_cartesia_voice_id
    
    SERVER_URL=https://your-ngrok-url.ngrok-free.app
+
+   # Optional for PostgreSQL app data
+   DATABASE_URL=postgresql://postgres:postgres@localhost:5432/customer_care
    ```
+
+   If you set `DATABASE_URL`, install dependencies and make sure PostgreSQL is running. Without `DATABASE_URL`, the app uses local `customer_care.db`.
 
 3. **Start Ngrok:**
    Expose port `8765` to the internet so Twilio can reach your webhooks.
@@ -78,7 +83,7 @@ This project allows customers to log a support issue (e.g., Network, Call Droppi
 
 - `server.py`: The main FastAPI application handling Web UI and Twilio Webhooks (`/twiml`, `/ws`).
 - `bot.py`: The Pipecat pipeline definition. Handles audio streaming, STT, LLM context aggregation, and TTS.
-- `db.py`: Simple SQLite database module to initialize tables and store incoming support requests.
+- `db.py`: Database module for PostgreSQL-backed app data, with SQLite fallback for local development.
 - `templates/support_form.html`: The frontend UI.
 
 ## Troubleshooting

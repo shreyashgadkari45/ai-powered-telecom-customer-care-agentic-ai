@@ -330,6 +330,11 @@
   gap: 1rem;
 }
 
+.composer-stack {
+  display: grid;
+  gap: 0.7rem;
+}
+
 .voice-panel {
   display: grid;
   gap: 1rem;
@@ -442,6 +447,35 @@
   gap: 1rem;
   min-height: 0;
   overflow: hidden;
+}
+
+.attachment-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0.65rem;
+  align-items: center;
+}
+
+.file-picker {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.55rem;
+  padding: 0 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 0.7rem;
+  background: #ffffff;
+  color: var(--text-strong);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.file-picker input {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .chat-window {

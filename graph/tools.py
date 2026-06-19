@@ -99,6 +99,11 @@ def check_payment_gateway(phone_number: str) -> str:
     """Check if the payment gateway is operational or experiencing issues."""
     return db.check_payment_gateway(phone_number)
 
+@tool
+def verify_order_payment(transaction_id: str) -> str:
+    """Check ecommerce payment status when money was deducted but an order was not placed."""
+    return db.verify_order_payment(transaction_id)
+
 # --- Billing ---
 
 @tool
@@ -199,6 +204,38 @@ def escalate_to_human(ticket_id: str) -> str:
     """Escalate a critical or unresolved ticket directly to a human support agent."""
     return db.escalate_to_human(ticket_id)
 
+# --- Ecommerce Orders & Products ---
+
+@tool
+def get_order_details(order_id: str) -> str:
+    """Fetch ecommerce order status, product, courier, tracking number, delivery date, and payment details by order ID."""
+    return db.get_order_details(order_id)
+
+@tool
+def get_customer_orders(phone_number: str) -> str:
+    """List known ecommerce orders for a customer phone number when they do not know the order ID."""
+    return db.get_customer_orders(phone_number)
+
+@tool
+def search_products(query: str = "", max_price: int | None = None, category: str = "") -> str:
+    """Search sample ecommerce products by query/category and optional maximum price."""
+    return db.search_products(query=query, max_price=max_price, category=category)
+
+@tool
+def get_product_details(product_id_or_name: str) -> str:
+    """Fetch product details such as price, stock, battery life, and Bluetooth calling support."""
+    return db.get_product_details(product_id_or_name)
+
+@tool
+def cancel_order(order_id: str) -> str:
+    """Cancel an ecommerce order if it is eligible and return refund information."""
+    return db.cancel_order(order_id)
+
+@tool
+def initiate_return(order_id: str, reason: str = "Customer return request") -> str:
+    """Start a return/replacement workflow for an order and return pickup/refund details."""
+    return db.initiate_return(order_id, reason)
+
 # --- Tool Groupings ---
 
 NETWORK_TOOLS = [
@@ -210,7 +247,7 @@ VOICE_SMS_TOOLS = [
 ]
 
 RECHARGE_TOOLS = [
-    verify_transaction, check_recharge_history, check_payment_gateway
+    verify_transaction, verify_order_payment, check_recharge_history, check_payment_gateway
 ]
 
 BILLING_TOOLS = [
@@ -237,7 +274,13 @@ TICKETING_TOOLS = [
     create_ticket, update_ticket, schedule_engineer_visit, escalate_to_human
 ]
 
+ECOMMERCE_TOOLS = [
+    get_order_details, get_customer_orders, search_products, get_product_details,
+    cancel_order, initiate_return, verify_order_payment
+]
+
 ALL_TOOLS = (
     NETWORK_TOOLS + VOICE_SMS_TOOLS + RECHARGE_TOOLS + BILLING_TOOLS +
-    SIM_TOOLS + BROADBAND_TOOLS + ROAMING_TOOLS + ACCOUNT_TOOLS + TICKETING_TOOLS
+    SIM_TOOLS + BROADBAND_TOOLS + ROAMING_TOOLS + ACCOUNT_TOOLS + TICKETING_TOOLS +
+    ECOMMERCE_TOOLS
 )
