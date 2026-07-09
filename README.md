@@ -9,7 +9,7 @@ This project allows customers to log a support issue (e.g., Network, Call Droppi
 
 - **Immediate AI Callback:** Instantly triggers an outbound Twilio voice call upon form submission.
 - **PostgreSQL-ready Database Integration:** Logs customer support requests, chat history, products, orders, and voice notifications through a database layer that supports PostgreSQL via `DATABASE_URL` and falls back to local SQLite for development.
-- **Context-Aware AI Agent:** Uses **Groq** (LLaMA 3.3) to power conversational logic, and **Cartesia** for realistic TTS. The AI knows the customer's name and issue before the call even starts.
+- **Context-Aware AI Agent:** Uses **Groq** (LLaMA 3.3) to power conversational logic, and **Deepgram** for STT/TTS. The AI knows the customer's name and issue before the call even starts.
 - **Tamil Language Support:** The AI customer service agent interacts entirely in Tamil to provide a localized experience.
 - **Glassmorphism UI:** A beautiful, responsive, single-page web interface for logging support tickets.
 
@@ -19,17 +19,16 @@ This project allows customers to log a support issue (e.g., Network, Call Droppi
 - **AI Framework:** Pipecat 1.2.1
 - **Telephony:** Twilio (Voice API)
 - **Database:** PostgreSQL for app data, with local SQLite fallback for development
-- **LLM:** Groq (`llama-3.3-70b-versatile`)
+- **LLM:** Groq (`openai/gpt-oss-120b`)
 - **Speech-to-Text (STT):** Deepgram
-- **Text-to-Speech (TTS):** Cartesia
+- **Text-to-Speech (TTS):** Deepgram
 
 ## Prerequisites
 
 1. A [Twilio](https://www.twilio.com/) account with a purchased phone number.
 2. A [Deepgram](https://deepgram.com/) API Key.
-3. A [Cartesia](https://cartesia.ai/) API Key and a valid Voice ID.
-4. A [Groq](https://groq.com/) API Key.
-5. [ngrok](https://ngrok.com/) installed to expose your local FastAPI server to the internet.
+3. A [Groq](https://groq.com/) API Key.
+4. [ngrok](https://ngrok.com/) installed to expose your local FastAPI server to the internet.
 
 ## Setup Instructions
 
@@ -46,13 +45,11 @@ This project allows customers to log a support issue (e.g., Network, Call Droppi
    TWILIO_AUTH_TOKEN=your_auth_token
    TWILIO_PHONE_NUMBER=+1234567890
    
-   DEEPGRAM_API_KEY=your_deepgram_key
-   GROQ_API_KEY=your_groq_key
-   
-   CARTESIA_API_KEY=your_cartesia_key
-   CARTESIA_VOICE_ID=your_cartesia_voice_id
-   
-   SERVER_URL=https://your-ngrok-url.ngrok-free.app
+    DEEPGRAM_API_KEY=your_deepgram_key
+    DEEPGRAM_TTS_VOICE=aura-2-helena-en
+    GROQ_API_KEY=your_groq_key
+    
+    SERVER_URL=https://your-ngrok-url.ngrok-free.app
 
    # Optional for PostgreSQL app data
    DATABASE_URL=postgresql://postgres:postgres@localhost:5432/customer_care
@@ -71,6 +68,22 @@ This project allows customers to log a support issue (e.g., Network, Call Droppi
    Start the FastAPI server.
    ```bash
    python server.py
+   ```
+
+   To run the main app and the new admin panel together with one command from the repository root:
+   ```powershell
+   .\start-all.bat
+   ```
+
+   This starts:
+   - Main customer-care backend: `http://localhost:8765`
+   - Main customer-care frontend: `http://localhost:5173`
+   - Admin backend: `http://localhost:8766`
+   - Admin panel frontend: `http://localhost:5174`
+
+   After the first run, you can skip dependency installation:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\start_all.ps1 -SkipInstall
    ```
 
 5. **Test the Flow:**

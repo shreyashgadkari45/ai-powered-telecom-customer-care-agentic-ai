@@ -3,14 +3,7 @@ from langgraph.prebuilt import create_react_agent
 from langchain_core.messages import SystemMessage
 import os
 import graph.tools as t
-from graph.prompts import (
-    account_prompt,
-    billing_prompt,
-    general_prompt,
-    order_prompt,
-    product_prompt,
-    technical_prompt,
-)
+from graph.agent_registry import AgentSpec, get_agent_specs
 
 
 REQUEST_STYLE_KEYWORDS = (
@@ -53,13 +46,28 @@ def specialist_response_mode(system_prompt: str, user_text: str) -> str:
 
     return "issue"
 
+
+def specialist_response_mode_for_spec(spec: AgentSpec, user_text: str) -> str:
+    if spec.name == "general":
+        return "general"
+
+    if user_text and spec.request_keywords and any(keyword in user_text for keyword in spec.request_keywords):
+        return "request"
+
+    return "issue"
+
 def get_llm():
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise ValueError("GROQ_API_KEY environment variable is required.")
-    return ChatGroq(model="llama-3.3-70b-versatile", temperature=0, max_tokens=180)
+    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    try:
+        max_tokens = int(os.getenv("GROQ_MAX_TOKENS", "120"))
+    except ValueError:
+        max_tokens = 120
+    return ChatGroq(model=model, temperature=0, max_tokens=max_tokens)
 
-def state_modifier(system_prompt: str):
+def state_modifier(system_prompt: str, spec: AgentSpec | None = None):
     def modifier(state):
         phone_no = state.get('phone_number', 'Unknown')
         user_text = latest_user_message(state)
@@ -77,7 +85,7 @@ def state_modifier(system_prompt: str):
         memory_text = "\n".join([f"- {fact}" for fact in memory_facts]) if memory_facts else "No saved preferences."
         issues_text = "\n".join([f"- {issue}" for issue in past_issues]) if past_issues else "No past issues logged."
         
-        is_general_agent = "General Support Agent" in system_prompt
+        is_general_agent = spec.name == "general" if spec else "General Support Agent" in system_prompt
         base_context = (
             f"--- CUSTOMER CONTEXT ---\n"
             f"Customer Name: {state.get('customer_name', 'Unknown')}\n"
@@ -95,11 +103,15 @@ def state_modifier(system_prompt: str):
             f"Use the customer context directly. Do not ask for phone number or account number again.\n"
         )
 
-        response_mode = specialist_response_mode(system_prompt, user_text)
+        response_mode = (
+            specialist_response_mode_for_spec(spec, user_text)
+            if spec
+            else specialist_response_mode(system_prompt, user_text)
+        )
 
         if is_general_agent:
             behavior_rules = (
-                "Voice/chat rule: be brief, natural, and conversational.\n"
+                "Voice/chat rule: reply fast with 1-2 short spoken sentences unless a tool result needs detail.\n"
                 "If the latest user message is only a greeting, greet them and ask for the issue.\n"
                 "If the latest user message is only an acknowledgement such as ok, okay, thanks, thank you, or bye, reply naturally and briefly.\n"
                 "For acknowledgement-only replies, do not repeat the issue-routed template and do not reopen the support flow.\n"
@@ -109,7 +121,7 @@ def state_modifier(system_prompt: str):
             )
         elif response_mode == "request":
             behavior_rules = (
-                "Voice/chat rule: help the customer complete the request in the same session where possible.\n"
+                "Voice/chat rule: reply fast with 1-2 short spoken sentences, then ask one next question only if needed.\n"
                 "The latest user message is a request or purchase intent, not a complaint.\n"
                 "Do not call it an issue unless the user describes a problem.\n"
                 "Use available tools when they can check the customer account, status, ticket, order, plan, bill, or service.\n"
@@ -118,35 +130,74 @@ def state_modifier(system_prompt: str):
             )
         else:
             behavior_rules = (
-                "Voice/chat rule: actively troubleshoot and try to solve the issue in this same session.\n"
+                "Voice/chat rule: reply fast with 1-2 short spoken sentences, then give one clear next action.\n"
                 "Do not stop at a routing confirmation when you can help diagnose, check status, explain the likely cause, or give next steps.\n"
-                "Use available tools when they can check account, service, billing, network, SIM, broadband, order, or ticket status.\n"
+                "Use available tools only when they can check ecommerce account, payment, order, product catalog, return, replacement, or ticket status.\n"
                 "Ask at most one focused follow-up question at a time if more detail is needed.\n"
                 "For voice, keep the answer natural and organized: acknowledge the issue, share the check or reasoning, then give the next action.\n"
                 "If the issue cannot be resolved through self-service or tools, create a ticket or explain escalation and summarize the captured issue.\n\n"
             )
 
+        if spec and spec.response_guidelines:
+            behavior_rules += (
+                "Agent-specific response guidelines:\n"
+                + "\n".join(f"- {rule}" for rule in spec.response_guidelines)
+                + "\n\n"
+            )
+
+        behavior_rules += (
+            "Voice/chat channel rule: keep spoken replies short and natural. "
+            "When the answer contains a long list, detailed steps, IDs, URLs, product options, order details, billing fields, documents, or troubleshooting instructions, "
+            "say briefly that the details are listed in chat and continue the detailed content there. "
+            "Do not read long lists aloud on a voice call.\n\n"
+            "Never expose internal tool call syntax, XML-like function tags, JSON tool calls, or implementation details to the customer. "
+            "Only provide the final customer-facing answer.\n\n"
+        )
+
         context = base_context + behavior_rules
         final_prompt = context + system_prompt
-        print(f"\n[AGENT ACTIVE] The {system_prompt.splitlines()[0].replace('You are the ', '')} is now handling the request.")
+        agent_label = spec.name if spec else system_prompt.splitlines()[0].replace("You are the ", "")
+        print(f"\n[AGENT ACTIVE] The {agent_label} agent is now handling the request.")
         return [SystemMessage(content=final_prompt)] + state["messages"]
     return modifier
+
+
+def resolve_tool_groups(group_names: tuple[str, ...]) -> list:
+    tool_groups = {
+        "memory": [t.remember_user_preference, t.log_customer_issue, t.user_account_details],
+        "network": t.NETWORK_TOOLS,
+        "voice_sms": t.VOICE_SMS_TOOLS,
+        "recharge": t.RECHARGE_TOOLS,
+        "billing": t.BILLING_TOOLS,
+        "sim": t.SIM_TOOLS,
+        "broadband": t.BROADBAND_TOOLS,
+        "roaming": t.ROAMING_TOOLS,
+        "account": t.ACCOUNT_TOOLS,
+        "ticketing": t.TICKETING_TOOLS,
+        "ecommerce": t.ECOMMERCE_TOOLS,
+    }
+
+    tools = []
+    seen = set()
+    for group_name in group_names:
+        for tool in tool_groups.get(group_name, []):
+            tool_name = getattr(tool, "name", repr(tool))
+            if tool_name not in seen:
+                tools.append(tool)
+                seen.add(tool_name)
+    return tools
 
 def create_specialists():
     llm = get_llm()
     
     from graph.state import TelecomState
-    
-    import graph.tools as t
-    
-    memory_tools = [t.remember_user_preference, t.log_customer_issue, t.user_account_details]
-    
-    agents = {
-        "technical": create_react_agent(llm, tools=memory_tools + t.NETWORK_TOOLS + t.BROADBAND_TOOLS + t.SIM_TOOLS, prompt=state_modifier(technical_prompt), state_schema=TelecomState),
-        "billing": create_react_agent(llm, tools=memory_tools + t.BILLING_TOOLS + t.RECHARGE_TOOLS + t.ECOMMERCE_TOOLS, prompt=state_modifier(billing_prompt), state_schema=TelecomState),
-        "account": create_react_agent(llm, tools=memory_tools + t.ACCOUNT_TOOLS, prompt=state_modifier(account_prompt), state_schema=TelecomState),
-        "product": create_react_agent(llm, tools=memory_tools + t.ACCOUNT_TOOLS + t.TICKETING_TOOLS + t.ECOMMERCE_TOOLS, prompt=state_modifier(product_prompt), state_schema=TelecomState),
-        "order": create_react_agent(llm, tools=memory_tools + t.TICKETING_TOOLS + t.ECOMMERCE_TOOLS, prompt=state_modifier(order_prompt), state_schema=TelecomState),
-        "general": create_react_agent(llm, tools=memory_tools + t.ACCOUNT_TOOLS + t.TICKETING_TOOLS + t.ECOMMERCE_TOOLS, prompt=state_modifier(general_prompt), state_schema=TelecomState),
-    }
+
+    agents = {}
+    for spec in get_agent_specs().values():
+        agents[spec.name] = create_react_agent(
+            llm,
+            tools=resolve_tool_groups(spec.tool_groups),
+            prompt=state_modifier(spec.prompt, spec),
+            state_schema=TelecomState,
+        )
     return agents

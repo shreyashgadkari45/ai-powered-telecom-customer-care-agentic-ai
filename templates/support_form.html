@@ -237,12 +237,19 @@
             window.MediaRecorder
         );
         const speechSynthesisSupported = "speechSynthesis" in window;
+        const urlParams = new URLSearchParams(window.location.search);
+        let selectedWorkflowId = urlParams.get("workflow_id") || urlParams.get("workflow") || "";
+        const adminRuntimeBaseUrl = urlParams.get("runtime") || "http://localhost:8766";
+        if (selectedWorkflowId) {
+            stepSubtitle.textContent = "Testing the published admin workflow. Voice, chat, and phone modes will use the selected workflow when supported.";
+        }
 
         let currentStreamId = null;
         let currentMode = "voice";
         let syncPollTimer = null;
         let renderedSyncedMessageIds = new Set();
         let renderedSyncedFingerprints = new Set();
+        let activeFormId = null;
         let isListening = false;
         let voiceSessionActive = false;
         let assistantSpeaking = false;
@@ -269,6 +276,24 @@
 
         function clearError() {
             errorMessage.textContent = "";
+        }
+
+        async function ensureSelectedWorkflow() {
+            if (selectedWorkflowId) {
+                return selectedWorkflowId;
+            }
+            try {
+                const res = await fetch("/api/active-workflow");
+                const data = await res.json();
+                selectedWorkflowId = data.workflow_id || "";
+                if (selectedWorkflowId) {
+                    const label = data.industry_label || data.name || "selected workflow";
+                    stepSubtitle.textContent = `Testing ${label}. Voice, chat, and phone modes will use the selected admin workflow.`;
+                }
+            } catch (error) {
+                selectedWorkflowId = "";
+            }
+            return selectedWorkflowId;
         }
 
         function setVoiceStatus(message) {
@@ -329,10 +354,65 @@
             scrollToBottom(chatBox);
         }
 
+        function createFormCard(form) {
+            const wrapper = document.createElement("div");
+            wrapper.className = "rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-4 text-sm text-slate-100";
+            wrapper.dataset.formId = String(form.id);
+
+            const title = document.createElement("div");
+            title.className = "mb-3 font-semibold text-emerald-300";
+            title.textContent = form.title || "Support Form";
+            wrapper.appendChild(title);
+
+            const fields = Array.isArray(form.fields) ? form.fields : [];
+            fields.forEach((field) => {
+                const label = document.createElement("label");
+                label.className = "mb-3 block";
+                const labelText = document.createElement("div");
+                labelText.className = "mb-1 text-xs font-semibold uppercase tracking-[0.12em] text-slate-400";
+                labelText.textContent = `${field.label || field.name}${field.required ? " *" : ""}`;
+                label.appendChild(labelText);
+
+                const input = field.type === "textarea" ? document.createElement("textarea") : document.createElement("input");
+                input.name = field.name || field.label || "";
+                input.required = Boolean(field.required);
+                if (field.type && field.type !== "textarea") {
+                    input.type = field.type;
+                }
+                input.className = "w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/20";
+                label.appendChild(input);
+                wrapper.appendChild(label);
+            });
+
+            const submit = document.createElement("button");
+            submit.type = "button";
+            submit.className = "mt-1 rounded-lg bg-emerald-600 px-4 py-2 font-semibold text-white transition hover:bg-emerald-500";
+            submit.textContent = "Submit Form";
+            submit.addEventListener("click", async () => {
+                await submitSessionForm(form, wrapper);
+            });
+            wrapper.appendChild(submit);
+
+            return wrapper;
+        }
+
+        function renderSessionForm(form) {
+            if (!form || !form.id || activeFormId === form.id) {
+                return;
+            }
+            activeFormId = form.id;
+            const row = document.createElement("div");
+            row.className = "flex justify-start";
+            row.appendChild(createFormCard(form));
+            chatBox.appendChild(row);
+            scrollToBottom(chatBox);
+        }
+
         function resetWorkspace() {
             chatBox.innerHTML = "";
             renderedSyncedMessageIds = new Set();
             renderedSyncedFingerprints = new Set();
+            activeFormId = null;
             setVoiceStatus("Connect to begin the browser voice session.");
             setCaptionMode("Standby");
             setAgentIndicator("Connecting...");
@@ -348,11 +428,18 @@
             }
         }
 
+        async function syncSupportSession() {
+            if (!currentStreamId) {
+                return;
+            }
+            await syncCallMessages();
+            await syncSessionForm();
+        }
+
         async function syncCallMessages() {
             if (!currentStreamId || currentMode !== "call") {
                 return;
             }
-            return;
 
             try {
                 const res = await fetch(`/api/chat-session/${encodeURIComponent(currentStreamId)}`);
@@ -361,9 +448,6 @@
                 }
                 const messages = await res.json();
                 messages.forEach((msg) => {
-                    if (msg.sender === "voice_user" || msg.sender === "voice_agent") {
-                        return;
-                    }
                     const stableId = msg.id || `${msg.timestamp}-${msg.sender}-${msg.message}`;
                     const fingerprint = `${msg.sender}|${msg.message}`;
                     if (renderedSyncedMessageIds.has(stableId) || renderedSyncedFingerprints.has(fingerprint)) {
@@ -371,8 +455,8 @@
                     }
                     renderedSyncedMessageIds.add(stableId);
                     renderedSyncedFingerprints.add(fingerprint);
-                    const sender = msg.sender === "agent" ? "agent" : "user";
-                    const agentName = sender === "agent" ? "Phone Voice Bot" : null;
+                    const sender = (msg.sender === "agent" || msg.sender === "voice_agent") ? "agent" : "user";
+                    const agentName = msg.sender === "voice_agent" ? "Phone Voice Bot" : (sender === "agent" ? "Chat Bot" : null);
                     addChatMessage(msg.message, sender, agentName);
                     setSubtitle(msg.message, sender === "agent" ? "Phone Voice Bot" : "Customer");
                 });
@@ -381,10 +465,71 @@
             }
         }
 
+        async function syncSessionForm() {
+            if (!currentStreamId) {
+                return;
+            }
+            try {
+                const phoneNo = identifierInput.value.trim();
+                const query = phoneNo ? `?phone_no=${encodeURIComponent(phoneNo)}` : "";
+                const res = await fetch(`/api/session-form/${encodeURIComponent(currentStreamId)}${query}`);
+                if (!res.ok) {
+                    return;
+                }
+                const data = await res.json();
+                if (data.form) {
+                    renderSessionForm(data.form);
+                    setVoiceStatus("A form is waiting in chat. Fill it here while the phone call stays connected.");
+                    setCaptionMode("Chat form ready");
+                }
+            } catch (error) {
+                console.warn("Unable to sync session form", error);
+            }
+        }
+
+        async function submitSessionForm(form, wrapper) {
+            const payload = {};
+            const missing = [];
+            wrapper.querySelectorAll("input, textarea").forEach((input) => {
+                const value = input.value.trim();
+                payload[input.name] = value;
+                if (input.required && !value) {
+                    missing.push(input.name);
+                }
+            });
+            if (missing.length) {
+                showError("Please fill all required form fields.");
+                return;
+            }
+            clearError();
+            try {
+                const submitStreamId = form.stream_id || currentStreamId;
+                const res = await fetch(`/api/session-form/${encodeURIComponent(submitStreamId)}/submit?form_id=${encodeURIComponent(form.id)}`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ workflow_id: selectedWorkflowId, data: payload })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    throw new Error(data.error || "Could not submit the form.");
+                }
+                wrapper.querySelectorAll("input, textarea, button").forEach((el) => {
+                    el.disabled = true;
+                });
+                addChatMessage(data.text || "Form submitted successfully.", "agent", data.agent || "Voice Bot");
+                renderedSyncedFingerprints.add(`agent|${data.text || ""}`);
+                activeFormId = null;
+                setVoiceStatus("Form submitted. The phone bot will acknowledge it on the call.");
+                setCaptionMode("Form submitted");
+            } catch (error) {
+                showError(error.message || "Could not submit the form.");
+            }
+        }
+
         function startSessionSync() {
             stopSessionSync();
-            syncCallMessages();
-            syncPollTimer = setInterval(syncCallMessages, 2500);
+            syncSupportSession();
+            syncPollTimer = setInterval(syncSupportSession, 1200);
         }
 
         function clearRestartTimer() {
@@ -887,10 +1032,11 @@
         }
 
         async function sendMessageToBackend(message) {
+            await ensureSelectedWorkflow();
             const res = await fetch("/chat", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ stream_id: currentStreamId, message })
+                body: JSON.stringify({ stream_id: currentStreamId, workflow_id: selectedWorkflowId, message })
             });
 
             let data = {};
@@ -952,6 +1098,7 @@
             try {
                 const data = await sendMessageToBackend(message);
                 await handleAssistantReply(data, currentMode === "voice");
+                await syncSupportSession();
                 if (data.text) {
                     renderedSyncedFingerprints.add(`agent|${data.text}`);
                 }
@@ -990,6 +1137,10 @@
             formData.append("stream_id", currentStreamId);
             formData.append("file", file);
             formData.append("note", note);
+            await ensureSelectedWorkflow();
+            if (selectedWorkflowId) {
+                formData.append("workflow_id", selectedWorkflowId);
+            }
 
             try {
                 const res = await fetch("/api/chat-attachment", { method: "POST", body: formData });
@@ -1028,10 +1179,15 @@
         }
 
         async function initializeBrowserSession(mode) {
+            await ensureSelectedWorkflow();
             const identifier = identifierInput.value.trim();
             const formData = new FormData();
             formData.append("identifier", identifier);
             formData.append("phone_no", identifier);
+            formData.append("phone", identifier);
+            if (selectedWorkflowId) {
+                formData.append("workflow_id", selectedWorkflowId);
+            }
 
             const res = await fetch("/request-chat", { method: "POST", body: formData });
             let data = {};
@@ -1045,7 +1201,7 @@
                 throw new Error(data.error || "Failed to create browser support session.");
             }
 
-            currentStreamId = data.stream_id;
+            currentStreamId = data.stream_id || data.session_id || data.session?.id;
             currentMode = mode;
             voiceSessionActive = mode === "voice";
             conversationComplete = false;
@@ -1054,6 +1210,7 @@
             callPanel.classList.add("hidden");
             resetWorkspace();
             setSessionIndicator(currentStreamId);
+            startSessionSync();
             stepSubtitle.textContent = mode === "voice"
                 ? "The browser voice bot is active. Speech and chat are both attached to the same support session."
                 : "Chat mode is active. You can still switch on browser voice later if the customer wants it.";
@@ -1075,6 +1232,7 @@
 
             const initData = await sendMessageToBackend("INIT");
             await handleAssistantReply(initData, mode === "voice");
+            await syncSupportSession();
             updateVoiceControls();
         }
 
@@ -1109,6 +1267,7 @@
 
             try {
                 if (mode === "call") {
+                    await ensureSelectedWorkflow();
                     const ready = await ensureCallModeReady();
                     if (!ready) {
                         throw new Error("Phone Call mode is unavailable until the public callback tunnel is active.");
@@ -1117,6 +1276,10 @@
                     const formData = new FormData();
                     formData.append("identifier", identifier);
                     formData.append("phone_no", identifier);
+                    formData.append("phone", identifier);
+                    if (selectedWorkflowId) {
+                        formData.append("workflow_id", selectedWorkflowId);
+                    }
 
                     const res = await fetch("/request-callback", { method: "POST", body: formData });
                     const data = await res.json();
@@ -1125,7 +1288,7 @@
                         throw new Error(data.error || "Failed to initiate callback.");
                     }
 
-                    currentStreamId = data.chat_stream_id;
+                    currentStreamId = data.chat_stream_id || data.session_id || data.session?.id || data.call_sid;
                     currentMode = "call";
                     voiceSessionActive = false;
                     conversationComplete = false;

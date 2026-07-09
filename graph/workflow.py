@@ -5,6 +5,7 @@ from graph.agents.verification import verification_node
 from graph.state import TelecomState
 from graph.agents.supervisor import supervisor_node
 from graph.agents.specialists import create_specialists
+from graph.agent_registry import get_agent_names
 
 # Create SQLite connection for checkpointer
 # LangGraph's SqliteSaver needs an open sqlite3 connection. 
@@ -14,7 +15,8 @@ memory = SqliteSaver(conn)
 
 def route_from_supervisor(state: TelecomState) -> str:
     # Read the next_agent from state, default to general if missing
-    return state.get("next_agent", "general")
+    next_agent = state.get("next_agent", "general")
+    return next_agent if next_agent in get_agent_names() else "general"
 
 
 def route_from_verification(state: TelecomState) -> str:
@@ -50,14 +52,7 @@ def build_workflow():
     builder.add_conditional_edges(
         "supervisor",
         route_from_supervisor,
-        {
-            "technical": "technical",
-            "billing": "billing",
-            "account": "account",
-            "product": "product",
-            "order": "order",
-            "general": "general"
-        }
+        {name: name for name in specialists.keys()}
     )
     
     # All specialists return back to supervisor to decide next steps or FINISH

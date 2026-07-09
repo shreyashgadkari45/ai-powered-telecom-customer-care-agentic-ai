@@ -105,6 +105,11 @@ function AppShell({ children }) {
 }
 
 function SupportPage() {
+  const selectedWorkflowId = useMemo(() => {
+    if (typeof window === 'undefined') return ''
+    const params = new URLSearchParams(window.location.search)
+    return params.get('workflow_id') || params.get('workflow') || ''
+  }, [])
   const browserVoiceSupported = useMemo(
     () =>
       typeof window !== 'undefined' &&
@@ -136,6 +141,7 @@ function SupportPage() {
     'Subtitles will appear here while the conversation is happening.',
   )
   const [chatMessages, setChatMessages] = useState([])
+  const [activeSessionForm, setActiveSessionForm] = useState(null)
   const [, setVoiceMessages] = useState([])
   const [isConnecting, setIsConnecting] = useState(false)
   const [isListening, setIsListening] = useState(false)
@@ -200,6 +206,7 @@ function SupportPage() {
   function resetWorkspace() {
     setChatMessages([])
     setVoiceMessages([])
+    setActiveSessionForm(null)
     syncedMessageIdsRef.current = new Set()
     syncedMessageFingerprintsRef.current = new Set()
     setVoiceStatus('Connect to begin the browser voice session.')
@@ -451,7 +458,7 @@ function SupportPage() {
     return apiRequest('/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ stream_id: streamId, message }),
+      body: JSON.stringify({ stream_id: streamId, workflow_id: selectedWorkflowId, message }),
     })
   }
 
@@ -578,8 +585,8 @@ function SupportPage() {
         setIsChatReplyPending(true)
       }
       const data = await sendMessageToBackend(text, streamId)
-      const shouldSpeakChatReply = !isVoice && mode === 'voice' && voiceSessionActiveRef.current
-      await handleAssistantReply(data, isVoice || shouldSpeakChatReply, source)
+      await handleAssistantReply(data, isVoice, source)
+      await syncSessionForm(chatStreamIdRef.current || streamId)
     } catch (caught) {
       setVoiceStatus('Assistant response failed. Continue in chat or reconnect the session.')
       setCaptionMode('Error')
@@ -603,7 +610,7 @@ function SupportPage() {
     formData.append('stream_id', chatStreamIdRef.current)
     formData.append('file', file)
     formData.append('note', note)
-    formData.append('notify_voice', mode === 'call' ? 'true' : 'false')
+    formData.append('notify_voice', 'false')
 
     try {
       setIsChatReplyPending(true)
@@ -620,8 +627,7 @@ function SupportPage() {
       if (upload.context_message) {
         syncedMessageFingerprintsRef.current.add(`user|${upload.context_message}`)
       }
-      const shouldSpeakChatReply = mode === 'voice' && voiceSessionActiveRef.current
-      await handleAssistantReply(upload, shouldSpeakChatReply, 'chat')
+      await handleAssistantReply(upload, false, 'chat')
     } catch (caught) {
       setError(caught.message)
     } finally {
@@ -631,27 +637,29 @@ function SupportPage() {
 
   async function syncChatSessionMessages(streamId) {
     if (!streamId) return
-    if (mode === 'call') return
     try {
       const rows = await apiRequest(`/api/chat-session/${encodeURIComponent(streamId)}`)
       const newMessages = []
       rows.forEach((row) => {
-        if (row.sender === 'voice_user' || row.sender === 'voice_agent') {
-          return
-        }
         const stableId = row.id ? String(row.id) : `${row.timestamp}-${row.sender}-${row.message}`
         const fingerprint = `${row.sender}|${row.message}`
         if (syncedMessageIdsRef.current.has(stableId) || syncedMessageFingerprintsRef.current.has(fingerprint)) {
           return
         }
+        const sender = row.sender === 'agent' || row.sender === 'voice_agent' ? 'agent' : 'user'
         syncedMessageIdsRef.current.add(stableId)
         syncedMessageFingerprintsRef.current.add(fingerprint)
         newMessages.push({
           id: `db-${stableId}`,
           createdAt: row.timestamp || new Date().toISOString(),
-          sender: row.sender === 'agent' ? 'agent' : 'user',
+          sender,
           message: row.message,
-          agentName: row.sender === 'agent' ? 'Phone Voice Bot' : undefined,
+          agentName:
+            row.sender === 'voice_agent'
+              ? 'Phone Voice Bot'
+              : row.sender === 'agent'
+                ? 'Chat Bot'
+                : undefined,
         })
       })
       if (newMessages.length) {
@@ -662,6 +670,49 @@ function SupportPage() {
       }
     } catch {
       // Keep polling quiet; call status already surfaces connection issues.
+    }
+  }
+
+  async function syncSessionForm(streamId) {
+    if (!streamId) return
+    try {
+      const phoneQuery = identifier.trim() ? `?phone_no=${encodeURIComponent(identifier.trim())}` : ''
+      const payload = await apiRequest(`/api/session-form/${encodeURIComponent(streamId)}${phoneQuery}`)
+      setActiveSessionForm(payload.form || null)
+      if (payload.form) {
+        setVoiceStatus('A form is ready in chat. Fill it here while the call stays connected.')
+        setCaptionMode('Chat form ready')
+      }
+    } catch {
+      // Keep polling quiet; the chat/session polling will continue.
+    }
+  }
+
+  async function submitSessionForm(form, values) {
+    if (!form?.id) return
+    const submitStreamId = form.stream_id || chatStreamIdRef.current
+    try {
+      setIsChatReplyPending(true)
+      const payload = await apiRequest(
+        `/api/session-form/${encodeURIComponent(submitStreamId)}/submit?form_id=${encodeURIComponent(form.id)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workflow_id: selectedWorkflowId, data: values }),
+        },
+      )
+      setActiveSessionForm(null)
+      addChannelMessage('chat', {
+        sender: 'agent',
+        message: payload.text || 'I have received your form.',
+        agentName: payload.agent || 'Voice Bot',
+      })
+      setVoiceStatus('Form submitted. The phone bot will acknowledge it on the call.')
+      setCaptionMode('Form submitted')
+    } catch (caught) {
+      setError(caught.message)
+    } finally {
+      setIsChatReplyPending(false)
     }
   }
 
@@ -879,6 +930,9 @@ function SupportPage() {
         const formData = new FormData()
         formData.append('identifier', identifier)
         formData.append('phone_no', identifier)
+        if (selectedWorkflowId) {
+          formData.append('workflow_id', selectedWorkflowId)
+        }
         const payload = await apiRequest('/request-callback', { method: 'POST', body: formData })
 
         resetWorkspace()
@@ -896,6 +950,9 @@ function SupportPage() {
       const formData = new FormData()
       formData.append('identifier', identifier)
       formData.append('phone_no', identifier)
+      if (selectedWorkflowId) {
+        formData.append('workflow_id', selectedWorkflowId)
+      }
       const payload = await apiRequest('/request-chat', { method: 'POST', body: formData })
 
       setVoiceStreamId(payload.stream_id)
@@ -922,7 +979,7 @@ function SupportPage() {
       const initData = await apiRequest('/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ stream_id: payload.stream_id, message: 'INIT' }),
+        body: JSON.stringify({ stream_id: payload.stream_id, workflow_id: selectedWorkflowId, message: 'INIT' }),
       })
       await handleAssistantReply(initData, mode === 'voice', 'voice')
     } catch (caught) {
@@ -957,15 +1014,17 @@ function SupportPage() {
   }, [mode])
 
   useEffect(() => {
-    if (mode !== 'call' || !chatStreamId || workspaceMode !== 'support') {
+    if (!chatStreamId || workspaceMode !== 'support') {
       return undefined
     }
     void syncChatSessionMessages(chatStreamId)
+    void syncSessionForm(chatStreamId)
     const timer = window.setInterval(() => {
       void syncChatSessionMessages(chatStreamId)
-    }, 2500)
+      void syncSessionForm(chatStreamId)
+    }, 1200)
     return () => window.clearInterval(timer)
-  }, [mode, chatStreamId, workspaceMode])
+  }, [chatStreamId, workspaceMode, identifier])
 
   useEffect(() => {
     if (!chatMessages.length || !shouldStickChatToBottomRef.current) {
@@ -1112,7 +1171,7 @@ function SupportPage() {
               </p>
             </div>
             <div className="chat-window" ref={chatWindowRef} onScroll={updateChatStickiness}>
-              {chatMessages.length === 0 ? (
+              {chatMessages.length === 0 && !activeSessionForm ? (
                 <div className="empty-chat">Messages will appear here as soon as the assistant starts talking.</div>
               ) : (
                 <>
@@ -1130,6 +1189,16 @@ function SupportPage() {
                       </div>
                     </div>
                   ))}
+                  {activeSessionForm ? (
+                    <div className="chat-row agent">
+                      <ChatBotAvatar />
+                      <SessionFormCard
+                        form={activeSessionForm}
+                        pending={isChatReplyPending}
+                        onSubmit={(values) => void submitSessionForm(activeSessionForm, values)}
+                      />
+                    </div>
+                  ) : null}
                   {isChatReplyPending ? (
                     <div className="chat-row agent">
                       <ChatBotAvatar />
@@ -1150,7 +1219,7 @@ function SupportPage() {
               <ChatComposer
                 onSend={(text) => void sendUserMessage(text, 'chat')}
                 onUpload={(file, note) => void uploadChatAttachment(file, note)}
-                disabled={!chatStreamId || isConnecting || chatConversationComplete}
+                disabled={!chatStreamId || isConnecting}
                 pending={isChatReplyPending}
               />
             </div>
@@ -1177,6 +1246,61 @@ function ChatBotAvatar() {
         <circle cx="24" cy="8.5" r="2.3" fill="#ffffff" />
         <path d="M23 32h2v5l4-3.2" fill="#ffffff" />
       </svg>
+    </div>
+  )
+}
+
+function SessionFormCard({ form, pending, onSubmit }) {
+  const [values, setValues] = useState({})
+  const [error, setError] = useState('')
+  const fields = Array.isArray(form?.fields) ? form.fields : []
+
+  function updateField(name, value) {
+    setValues((previous) => ({ ...previous, [name]: value }))
+    setError('')
+  }
+
+  function submit() {
+    const missing = fields.filter((field) => field.required && !String(values[field.name] || '').trim())
+    if (missing.length) {
+      setError('Please fill all required fields.')
+      return
+    }
+    onSubmit(values)
+  }
+
+  return (
+    <div className="session-form-card">
+      <span className="bubble-label">{form?.title || 'Support Form'}</span>
+      <div className="session-form-grid">
+        {fields.map((field) => {
+          const name = field.name || field.label
+          const label = `${field.label || name}${field.required ? ' *' : ''}`
+          return (
+            <label key={name} className="session-form-field">
+              <span>{label}</span>
+              {field.type === 'textarea' ? (
+                <textarea
+                  value={values[name] || ''}
+                  disabled={pending}
+                  onChange={(event) => updateField(name, event.target.value)}
+                />
+              ) : (
+                <input
+                  type={field.type || 'text'}
+                  value={values[name] || ''}
+                  disabled={pending}
+                  onChange={(event) => updateField(name, event.target.value)}
+                />
+              )}
+            </label>
+          )
+        })}
+      </div>
+      {error ? <p className="session-form-error">{error}</p> : null}
+      <button type="button" className="primary-button session-form-submit" disabled={pending} onClick={submit}>
+        {pending ? 'Submitting...' : 'Submit Form'}
+      </button>
     </div>
   )
 }

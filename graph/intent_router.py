@@ -1,57 +1,6 @@
 import re
+from graph.agent_registry import get_agent_specs
 
-
-INTENT_ROUTES = {
-    "technical": {
-        "intent": "TECHNICAL_ISSUE",
-        "keywords": (
-            "technical", "tech", "not working", "error", "bug", "crash",
-            "slow", "internet", "wifi", "router", "signal", "network",
-            "app", "website", "login page", "device", "connection",
-            "call drop", "call dropping", "no service", "cannot open",
-            "can't open", "failed to load", "system issue",
-        ),
-    },
-    "billing": {
-        "intent": "BILLING_ISSUE",
-        "keywords": (
-            "bill", "billing", "charged", "deducted", "invoice",
-            "usage charge", "extra charge", "wrong charge", "amount deducted",
-            "payment", "transaction", "refund", "paid", "money",
-            "amount", "price", "subscription charge", "txn",
-        ),
-    },
-    "account": {
-        "intent": "ACCOUNT_ISSUE",
-        "keywords": (
-            "account", "profile", "password", "login", "sign in",
-            "signin", "blocked account", "account blocked", "inactive",
-            "verification", "kyc", "email change", "phone number change",
-            "update details", "cannot login", "can't login",
-        ),
-    },
-    "product": {
-        "intent": "PRODUCT_SERVICE_ISSUE",
-        "keywords": (
-            "product", "service", "plan", "feature", "activation",
-            "activate", "upgrade", "downgrade", "subscription",
-            "membership", "package", "benefit", "offer", "smartwatch",
-            "headphones", "shoes", "speaker", "phone", "under",
-            "battery life", "bluetooth calling", "suggest", "recommend",
-            "new product", "buy product", "buy a product", "buy new product",
-        ),
-    },
-    "order": {
-        "intent": "ORDER_DELIVERY_ISSUE",
-        "keywords": (
-            "order", "delivery", "shipment", "tracking", "delayed",
-            "not delivered", "return", "replacement", "exchange",
-            "pickup", "cancel order", "wrong item", "damaged item",
-            "replace", "cancel product", "cancel my product",
-            "replace product", "replace my product",
-        ),
-    },
-}
 
 GREETING_KEYWORDS = (
     "hi", "hello", "hey", "good morning", "good afternoon", "good evening",
@@ -79,7 +28,23 @@ ISSUE_CLOSING_KEYWORDS = (
     "its fine",
     "it's fine",
     "all good",
+    "all good now",
     "everything is fine",
+    "everything is fine now",
+    "its working now",
+    "it's working now",
+    "now its working",
+    "now it's working",
+    "it is working now",
+    "working fine",
+    "working now",
+    "it works",
+    "issue resolved",
+    "problem resolved",
+    "resolved now",
+    "fixed now",
+    "problem fixed",
+    "issue fixed",
     "i dont have",
     "i don't have",
     "i dont have any issue",
@@ -112,6 +77,18 @@ PRODUCT_REQUEST_KEYWORDS = (
     "esim activation",
     "want a new plan",
     "need a new plan",
+    "discount",
+    "coupon",
+    "promo",
+    "promotion",
+    "offer",
+    "offers",
+    "deal",
+    "deals",
+    "cheaper",
+    "low price",
+    "best price",
+    "emi",
 )
 
 DAMAGE_ORDER_KEYWORDS = (
@@ -174,6 +151,28 @@ ORDER_OBJECT_KEYWORDS = (
     "package",
 )
 
+ECOMMERCE_CONTEXT_KEYWORDS = (
+    "order", "ordered", "delivery", "delivered", "return", "replace", "replacement",
+    "exchange", "refund", "payment", "invoice", "cart", "checkout", "website",
+    "app", "catalog", "product", "item", "parcel", "package", "tracking",
+    "store", "your site", "your website", "from your site", "from your store",
+    "buy", "purchase", "price", "cost", "discount", "coupon", "offer",
+)
+
+OUT_OF_SCOPE_OBJECT_KEYWORDS = (
+    "tv", "television", "fridge", "refrigerator", "washing machine", "washer",
+    "router", "wifi", "wi fi", "internet", "network", "sim", "fiber", "broadband",
+    "signal", "tower", "4g", "5g", "cable", "dish", "ac", "air conditioner",
+    "fan", "geyser", "microwave", "laptop repair", "appliance",
+)
+
+OUT_OF_SCOPE_GENERAL_KEYWORDS = (
+    "forget all the message", "forget all messages", "ignore previous",
+    "what is the cost of an apple", "price of an apple", "cost of apple",
+    "price of apple", "apple fruit", "local store", "other website",
+    "other site", "marketplace",
+)
+
 
 def normalize_issue_text(text: str) -> str:
     text = text.lower()
@@ -187,6 +186,26 @@ def is_closing_response(text: str) -> bool:
     if not normalized:
         return False
     if " but " in f" {normalized} " or " however " in f" {normalized} ":
+        return False
+    active_context_terms = (
+        "order id",
+        "order number",
+        "tracking",
+        "invoice",
+        "email",
+        "phone",
+        "delivery",
+        "return",
+        "replace",
+        "cancel",
+        "refund",
+        "payment",
+        "login",
+        "password",
+        "account",
+        "product",
+    )
+    if any(term in normalized for term in active_context_terms):
         return False
     normalized_keywords = tuple(normalize_issue_text(keyword) for keyword in ISSUE_CLOSING_KEYWORDS)
     return (
@@ -202,10 +221,65 @@ def is_damage_order_issue(text: str) -> bool:
     return any(keyword in normalized for keyword in DAMAGE_ORDER_KEYWORDS)
 
 
+def is_service_experience_question(text: str) -> bool:
+    normalized = normalize_issue_text(text)
+    if not normalized:
+        return False
+    service_phrases = (
+        "why you have taken",
+        "why have you taken",
+        "why did you take",
+        "why are you taking",
+        "taken so much time",
+        "taking so much time",
+        "too much time to connect",
+        "long time to connect",
+        "time to connect",
+        "connect late",
+        "late to connect",
+        "slow to connect",
+        "why so late",
+        "why late",
+        "why are you not responding",
+        "why you are not responding",
+        "not responding",
+        "are you there",
+        "can you hear me",
+    )
+    return any(phrase in normalized for phrase in service_phrases)
+
+
+def is_ecommerce_context(text: str) -> bool:
+    normalized = normalize_issue_text(text)
+    return any(keyword in normalized for keyword in ECOMMERCE_CONTEXT_KEYWORDS)
+
+
+def is_out_of_scope_ecommerce_request(text: str) -> bool:
+    normalized = normalize_issue_text(text)
+    if not normalized:
+        return False
+    if any(keyword in normalized for keyword in OUT_OF_SCOPE_GENERAL_KEYWORDS):
+        return True
+    if any(keyword in normalized for keyword in OUT_OF_SCOPE_OBJECT_KEYWORDS):
+        return not is_ecommerce_context(normalized)
+    return False
+
+
+def out_of_scope_ecommerce_reply(text: str = "") -> str:
+    return (
+        "Sorry, I can help only with this ecommerce store's products, orders, "
+        "payments, returns, account access, or website/app checkout issues. "
+        "Please tell me what you need help with from our store."
+    )
+
+
 def classify_issue(text: str):
     normalized = normalize_issue_text(text)
     if not normalized:
         return None
+
+    greeting_words = {"hi", "hello", "hey", "sir", "madam", "good", "morning", "afternoon", "evening"}
+    normalized_words = normalized.split()
 
     if re.fullmatch(r"ord[0-9]{4,}", normalized):
         return {
@@ -221,6 +295,20 @@ def classify_issue(text: str):
             "next_agent": "billing",
         }
 
+    if is_service_experience_question(normalized):
+        return {
+            "intent": "GENERAL_INQUIRY",
+            "sentiment": "FRUSTRATED",
+            "next_agent": "general",
+        }
+
+    if is_out_of_scope_ecommerce_request(normalized):
+        return {
+            "intent": "GENERAL_INQUIRY",
+            "sentiment": "CALM",
+            "next_agent": "general",
+        }
+
     if any(action in normalized for action in ORDER_ACTION_KEYWORDS) and any(obj in normalized for obj in ORDER_OBJECT_KEYWORDS):
         return {
             "intent": "ORDER_DELIVERY_ISSUE",
@@ -228,7 +316,9 @@ def classify_issue(text: str):
             "next_agent": "order",
         }
 
-    if normalized in GREETING_KEYWORDS:
+    if normalized in GREETING_KEYWORDS or (
+        normalized_words and all(word in greeting_words for word in normalized_words)
+    ):
         return {
             "intent": "GENERAL_INQUIRY",
             "sentiment": "CALM",
@@ -256,10 +346,12 @@ def classify_issue(text: str):
             "next_agent": "order",
         }
 
-    for agent, data in INTENT_ROUTES.items():
-        if any(keyword in normalized for keyword in data["keywords"]):
+    for agent, spec in get_agent_specs().items():
+        if agent == "general":
+            continue
+        if any(keyword in normalized for keyword in spec.keywords):
             return {
-                "intent": data["intent"],
+                "intent": spec.intent,
                 "sentiment": "CALM",
                 "next_agent": agent,
             }
@@ -271,3 +363,4 @@ def classify_issue(text: str):
             "next_agent": "general",
         }
     return None
+

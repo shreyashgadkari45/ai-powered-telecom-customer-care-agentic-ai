@@ -601,6 +601,61 @@
   min-width: 6.5rem;
 }
 
+.session-form-card {
+  width: min(100%, 34rem);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  border-radius: 1rem;
+  background: #ffffff;
+  color: var(--text);
+  padding: 1rem;
+  box-shadow: 0 12px 24px rgba(15, 118, 110, 0.08);
+}
+
+.session-form-grid {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.session-form-field {
+  display: grid;
+  gap: 0.32rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--muted);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.session-form-field input,
+.session-form-field textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  padding: 0.75rem 0.85rem;
+  color: var(--text);
+  background: #fff;
+  font: inherit;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.session-form-field textarea {
+  min-height: 5rem;
+  resize: vertical;
+}
+
+.session-form-error {
+  margin: 0.75rem 0 0;
+  color: var(--accent);
+  font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.session-form-submit {
+  margin-top: 0.9rem;
+}
+
 .typing-dots {
   display: inline-flex;
   align-items: center;

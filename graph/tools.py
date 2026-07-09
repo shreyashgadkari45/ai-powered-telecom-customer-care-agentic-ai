@@ -1,5 +1,21 @@
 from langchain_core.tools import tool
+from pydantic import BaseModel, Field
 import db
+
+
+class SearchProductsInput(BaseModel):
+    query: str = Field(
+        default="",
+        description="Optional product name, feature, or keyword to search for. Use an empty string when not needed.",
+    )
+    max_price: int | str = Field(
+        default=0,
+        description="Maximum product price. Use integer 0 when there is no price limit; numeric strings are accepted as a fallback.",
+    )
+    category: str = Field(
+        default="",
+        description="Optional product category such as phone, watch, earbuds, SIM, or plan. Use an empty string when not needed.",
+    )
 
 # --- Account & Profile ---
 
@@ -216,10 +232,34 @@ def get_customer_orders(phone_number: str) -> str:
     """List known ecommerce orders for a customer phone number when they do not know the order ID."""
     return db.get_customer_orders(phone_number)
 
-@tool
-def search_products(query: str = "", max_price: int | None = None, category: str = "") -> str:
-    """Search sample ecommerce products by query/category and optional maximum price."""
-    return db.search_products(query=query, max_price=max_price, category=category)
+@tool(args_schema=SearchProductsInput)
+def search_products(query: str = "", max_price: int | str = 0, category: str = "") -> str:
+    """Search sample ecommerce products by query/category and optional maximum price. Use integer max_price=0 when there is no price limit."""
+    try:
+        normalized_max_price = int(str(max_price).strip() or "0")
+    except (TypeError, ValueError):
+        normalized_max_price = 0
+    product_context = f"{query} {category}".lower()
+    high_value_terms = ("phone", "mobile", "smartphone", "watch", "headphone", "earbud", "speaker")
+    if 0 < normalized_max_price < 100 and any(term in product_context for term in high_value_terms):
+        normalized_max_price *= 1000
+    category_aliases = {
+        "phone": "Mobile",
+        "smartphone": "Mobile",
+        "mobile phone": "Mobile",
+        "watch": "Smartwatch",
+        "earbuds": "Audio",
+        "earphone": "Audio",
+        "earphones": "Audio",
+        "headphone": "Audio",
+        "headphones": "Audio",
+        "speaker": "Audio",
+        "shoe": "Footwear",
+        "shoes": "Footwear",
+    }
+    normalized_category = category_aliases.get(category.strip().lower(), category)
+    price_limit = normalized_max_price if normalized_max_price > 0 else None
+    return db.search_products(query=query, max_price=price_limit, category=normalized_category)
 
 @tool
 def get_product_details(product_id_or_name: str) -> str:

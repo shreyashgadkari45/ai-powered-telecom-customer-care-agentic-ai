@@ -1,10 +1,10 @@
-pipecat-ai[cartesia,groq,google,silero,deepgram]
+pipecat-ai[groq,google,silero,deepgram]
 fastapi
 uvicorn
 python-dotenv
 loguru
 twilio
-pipecat-ai[cartesia,groq,google,silero,deepgram]
+pipecat-ai[groq,google,silero,deepgram]
 fastapi
 uvicorn
 python-dotenv
